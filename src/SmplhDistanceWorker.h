@@ -868,7 +868,9 @@ public:
   }
   void submit(std::uint64_t seq,uint32_t frame,double time,const float * vertices,uint32_t nvertices,
               const float * previousVertices,double framePeriod,bool frozen,
-              const mjData * data,const mjModel * model,int humanSurfaceGeom)
+              const mjData * data,const mjModel * model,int humanSurfaceGeom,
+              bool humanKinematicVelocityUnavailable=false,
+              const std::vector<SmplhRobotPose> * humanKinematicMotion=nullptr)
   {
     auto input=std::make_unique<SmplhQueryInput>(); input->sequence=seq; input->frame=frame; input->time=time;
     input->frozen = frozen;
@@ -917,6 +919,21 @@ public:
       mj_objectVelocity(model, data, mjOBJ_BODY, bodyId, velocity, 0);
       pose.body_angular_velocity = Eigen::Vector3d(velocity[0], velocity[1], velocity[2]);
       pose.body_linear_velocity = Eigen::Vector3d(velocity[3], velocity[4], velocity[5]);
+      // Live pose overwrites do not encode measured joint velocities in mjData.
+      if(humanKinematicVelocityUnavailable)
+      {
+        const size_t region = input->human_capsule_poses.size();
+        if(humanKinematicMotion && humanKinematicMotion->size() == humanCapsuleIds_.size())
+        {
+          pose.body_linear_velocity = (*humanKinematicMotion)[region].body_linear_velocity;
+          pose.body_angular_velocity = (*humanKinematicMotion)[region].body_angular_velocity;
+        }
+        else
+        {
+          pose.body_linear_velocity.setConstant(std::numeric_limits<double>::quiet_NaN());
+          pose.body_angular_velocity.setConstant(std::numeric_limits<double>::quiet_NaN());
+        }
+      }
       input->human_capsule_poses.push_back(pose);
     }
     input->robot_poses.reserve(robots_.size());
