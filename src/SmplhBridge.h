@@ -40,6 +40,8 @@ class SmplhBridge
   SmplLiveInput live_;
   bool liveHoldForControl_ = false;
   double liveStatusTime_ = -1;
+  double visualMaxSampleAge_ = 0.25;
+  double simulationTime_ = 0;
   mjData * livePreviousData_ = nullptr;
   std::vector<mc_mujoco::SmplhRobotPose> liveHumanMotion_;
   bool smpl_ = false, stale_ = false, havePose_ = false;
@@ -76,6 +78,7 @@ class SmplhBridge
   unsigned int steps_ = 0, distanceEvery_ = 25;
   bool distanceEnabled_ = true;
   std::string distanceGeometry_ = "mesh";
+  bool distanceGeometryConfigured_ = false;
   bool contactsEnabled_ = true;
   mjData * contactData_ = nullptr;
   std::vector<std::pair<int, int>> contactBodies_; // target mocap id, skeleton body id
@@ -377,7 +380,9 @@ class SmplhBridge
         }
       }
       contactsEnabled_ = false;
-      if(distanceGeometry_ == "mesh")
+      // Preserve the legacy SMPL_DISTANCE_GEOMETRY comparison setting only
+      // when no controller SSMPFL geometry was selected.
+      if(!distanceGeometryConfigured_)
       {
         const char * comparison = std::getenv("SMPL_DISTANCE_GEOMETRY");
         distanceGeometry_ = comparison ? comparison : "collision";
@@ -415,11 +420,17 @@ public:
   void configureDistanceGeometry(const Config & controllerConfig)
   {
     if(initialized_) throw std::runtime_error("Configure SMPL-H separation geometry before playback initialization");
-    distanceGeometry_ = controllerConfig.has("SSMPFL") ? "collision" : "mesh";
-    if(controllerConfig.has("SSMPFL"))
+    distanceGeometryConfigured_ = controllerConfig.has("SSMPFL");
+    distanceGeometry_ = distanceGeometryConfigured_ ? "collision" : "mesh";
+    if(distanceGeometryConfigured_)
+    {
       controllerConfig("SSMPFL")("SeparationGeometry", distanceGeometry_);
+      controllerConfig("SSMPFL")("MaxSampleAgeSeconds", visualMaxSampleAge_);
+    }
     if(distanceGeometry_ != "mesh" && distanceGeometry_ != "collision")
       throw std::runtime_error("SSMPFL.SeparationGeometry must be mesh or collision");
+    if(!std::isfinite(visualMaxSampleAge_) || visualMaxSampleAge_ <= 0)
+      throw std::runtime_error("SSMPFL.MaxSampleAgeSeconds must be positive and finite");
   }
   template<typename Config>
   void configureContactSizes(const Config & controllerConfig)
@@ -779,6 +790,7 @@ public:
     holdStationaryRobot(m, d);
     if(mapping_ == MAP_FAILED) return;
     if(!std::isfinite(d->time) || d->time < 0) return;
+    simulationTime_ = d->time;
     uint64_t index = static_cast<uint64_t>(std::floor(d->time * fps_ + 1e-9));
     uint32_t next = freezeFrame_ >= 0 ? static_cast<uint32_t>(freezeFrame_)
                   : loop_ ? index % frameCount_ : static_cast<uint32_t>(std::min<uint64_t>(index, frameCount_ - 1));
@@ -884,10 +896,15 @@ public:
                << ",\"source_age_s\":" << (live_.received > 0 ? SmplLiveInput::now()-live_.received : -1)
                << ",\"stale\":" << (stale_ ? "true" : "false")
                << ",\"snapshot_ready\":" << (sample.ready ? "true" : "false")
+               << ",\"distance_geometry\":\"" << distanceGeometry_ << "\""
+               << ",\"distance_total_pairs\":" << sample.total_pairs
+               << ",\"distance_sequence\":" << sample.sequence
+               << ",\"distance_age_s\":" << d->time - sample.sample_simulation_time
+               << ",\"distance_query_s\":" << sample.worker_duration_seconds
                << ",\"geometry_ready\":" << (visualSnapshot().ready ? "true" : "false")
                << ",\"human_pose_held\":" << (humanPoseHeld() ? "true" : "false")
                << ",\"controller_hold_policy\":" << (liveHoldForControl_ ? "true" : "false")
-               << ",\"controller_using_held_pose\":" << (holdingHumanForControl() ? "true" : "false")
+               << ",\"controller_using_held_pose\":" << ((holdingHumanForControl() || (sample.ready && sample.motion_frame < frame_)) ? "true" : "false")
                << ",\"snapshot_frame\":" << sample.motion_frame
                << ",\"rejected_frames\":" << live_.rejectedFrames
                << ",\"root_position_m\":[" << live_.pose[0] << ',' << live_.pose[1] << ',' << live_.pose[2] << "]}\n";
@@ -898,9 +915,14 @@ public:
   human_robot_distance::Snapshot snapshot() const
   {
     auto result = distanceWorker_.latest();
-    if(smpl_ && (!havePose_ || result.motion_frame != frame_
+    // The distance worker runs asynchronously. In live hold mode, keep its last
+    // completed geometry usable while it computes distances for a newer pose.
+    // The controller still checks sample age and robot witness agreement.
+    const bool pendingLivePose = live_.enabled && liveHoldForControl_ && havePose_
+                              && result.ready && result.motion_frame < frame_;
+    if(smpl_ && (!havePose_ || (result.motion_frame != frame_ && !pendingLivePose)
        || ((!live_.enabled || !liveHoldForControl_) && (stale_ || (live_.enabled && !live_.fresh()))))) result.ready = false;
-    if(holdingHumanForControl())
+    if(holdingHumanForControl() || pendingLivePose)
     {
       result.playback_frozen = true;
       for(auto & region : result.regions)
@@ -916,12 +938,18 @@ public:
     return live_.enabled && liveHoldForControl_ && live_.havePose && (!live_.fresh() || liveHumanMotion_.empty());
   }
   bool controlHoldEnabled() const { return liveHoldForControl_; }
+  const std::string & distanceGeometry() const { return distanceGeometry_; }
   bool humanPoseHeld() const { return live_.enabled && live_.havePose && !live_.fresh(); }
   human_robot_distance::Snapshot visualSnapshot() const
   {
     if(!live_.enabled) return snapshot();
     auto result = distanceWorker_.latest();
-    if(!havePose_ || result.motion_frame != frame_) result.ready = false;
+    // Keep the last completed overlay during a live pose handoff only while
+    // its distance sample is within the controller's configured age limit.
+    const bool pendingLivePose = liveHoldForControl_ && result.ready && result.motion_frame < frame_;
+    const double age = simulationTime_ - result.sample_simulation_time;
+    if(!havePose_ || (result.motion_frame != frame_ && !pendingLivePose)
+       || !std::isfinite(age) || age < 0 || age > visualMaxSampleAge_) result.ready = false;
     return result;
   }
   void renderDistanceOverlay(mjvScene * scene) const
