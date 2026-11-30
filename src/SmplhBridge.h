@@ -295,6 +295,11 @@ class SmplhBridge
     frameCount_ = h->frames; vertexCount_ = h->vertices; faceCount_ = h->faces; fps_ = h->fps;
     const char * cursor = static_cast<const char *>(mapping_) + sizeof(Header);
     const char * end = static_cast<const char *>(mapping_) + bytes_;
+    const auto liveVertexCount = live_.vertices.size() / 3;
+    if(live_.enabled && h->vertices != liveVertexCount)
+      throw std::runtime_error("Live SMPL requires a version-2 cache with exactly "
+                               + std::to_string(liveVertexCount) + " vertices; cache declares "
+                               + std::to_string(h->vertices));
     for(uint32_t r = 0; r < h->regions; ++r)
     {
       if(end - cursor < 68) throw std::runtime_error("Truncated SMPL-H region table");
