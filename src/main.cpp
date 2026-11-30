@@ -59,6 +59,9 @@ int main(int argc, char * argv[])
   // Initialize CLI11 App
   CLI::App app{"mc_mujoco options"};
 
+  app.add_option("--mujoco-config", config.mujoco_config, "MuJoCo scene and visualization profile")
+      ->check(CLI::ExistingFile);
+
   // Positional + Option flag for configuration
   app.add_option("mc-config,-f,--mc-config", config.mc_config, "Configuration given to mc_rtc");
 

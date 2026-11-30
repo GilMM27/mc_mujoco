@@ -130,7 +130,7 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
   { return fs::path(mc_mujoco::SHARE_FOLDER) / (robot_name + ".yaml"); };
   auto get_robot_cfg_path = [&](const std::string & robot_name) -> std::string
   {
-    if(fs::exists(get_robot_cfg_path_local(robot_name)))
+    if(config.mujoco_config.empty() && fs::exists(get_robot_cfg_path_local(robot_name)))
     {
       return get_robot_cfg_path_local(robot_name).string();
     }
@@ -149,7 +149,8 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
   std::map<std::string, std::string> pdGainsFiles;
 
   // load all robots named in mujoco config
-  auto mc_mujoco_cfg_path = fmt::format("{}/mc_mujoco.yaml", USER_FOLDER);
+  auto mc_mujoco_cfg_path = config.mujoco_config.empty() ? fmt::format("{}/mc_mujoco.yaml", USER_FOLDER)
+                                                        : config.mujoco_config;
   auto mc_mujoco_cfg = [&mc_mujoco_cfg_path]() -> mc_rtc::Configuration
   {
     if(fs::exists(mc_mujoco_cfg_path))
@@ -1606,6 +1607,7 @@ void MjSimImpl::stopSimulation() {}
 
 void MjSimImpl::saveGUISettings()
 {
+  if(!config.mujoco_config.empty()) { return; }
   auto user_path = fs::path(USER_FOLDER);
   if(!fs::exists(user_path))
   {
