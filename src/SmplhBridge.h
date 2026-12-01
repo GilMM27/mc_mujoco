@@ -99,10 +99,10 @@ class SmplhBridge
   int lastContactCount_ = 0;
   double lastContactDepth_ = 0;
 
-  void updateLiveMotion(const mjModel * m, const mjData * d)
+  void updateHumanMotion(const mjModel * m, const mjData * d, const float * previousPose, double period)
   {
     liveHumanMotion_.clear();
-    if(live_.previousPose.size() != 99 || !(live_.previousPeriod > 0) || !live_.valid) return;
+    if(!previousPose || !(period > 0) || !std::isfinite(period)) return;
     if(!livePreviousData_) livePreviousData_ = mj_makeData(m);
     if(!livePreviousData_) throw std::runtime_error("Cannot allocate previous live human kinematics");
     mju_copy(livePreviousData_->qpos, d->qpos, m->nq);
@@ -110,7 +110,7 @@ class SmplhBridge
     {
       auto * target = livePreviousData_->qpos + m->jnt_qposadr[joints_[joint]];
       const int count = joint ? 4 : 7;
-      for(int k = 0; k < count; ++k) target[k] = live_.previousPose[offset+k];
+      for(int k = 0; k < count; ++k) target[k] = previousPose[offset+k];
       if(joint == 0)
       {
         mjtNum position[3], orientation[4];
@@ -128,9 +128,9 @@ class SmplhBridge
       mc_mujoco::SmplhRobotPose motion;
       const Eigen::Map<const Eigen::Vector3d> current(d->xpos+3*body), previous(livePreviousData_->xpos+3*body);
       const Eigen::Map<const Eigen::Matrix<double,3,3,Eigen::RowMajor>> currentRotation(d->xmat+9*body), previousRotation(livePreviousData_->xmat+9*body);
-      motion.body_linear_velocity = (current-previous)/live_.previousPeriod;
+      motion.body_linear_velocity = (current-previous)/period;
       const Eigen::AngleAxisd delta(currentRotation*previousRotation.transpose());
-      motion.body_angular_velocity = delta.axis()*delta.angle()/live_.previousPeriod;
+      motion.body_angular_velocity = delta.axis()*delta.angle()/period;
       liveHumanMotion_.push_back(motion);
     }
   }
@@ -844,7 +844,20 @@ public:
     // Restore its cached pose even while a frame is held (including freeze
     // and the final frame), or its geoms fall below the fixed display mesh.
     mj_forward(m, d);
-    if(live_.enabled && next != frame_) updateLiveMotion(m,d);
+    if(smpl_ && next != frame_)
+    {
+      const float * previousPose = nullptr;
+      double period = 0;
+      if(live_.enabled)
+      {
+        if(live_.valid && live_.previousPose.size() == nq_)
+        { previousPose = live_.previousPose.data(); period = live_.previousPeriod; }
+      }
+      else if(next > 0 && frame_ != UINT32_MAX && next > frame_
+              && validity_[next] && validity_[next-1])
+      { previousPose = qpos_ + static_cast<size_t>(next-1) * nq_; period = timestamps_[next] - timestamps_[next-1]; }
+      updateHumanMotion(m, d, previousPose, period);
+    }
     if(next != frame_)
     {
       int va = m->mesh_vertadr[mesh_], na = m->mesh_normaladr[mesh_];
@@ -882,10 +895,11 @@ public:
       // In explicit simulation hold mode the modeled human is stationary;
       // these are model velocities, not new measurements of the real person.
       std::vector<mc_mujoco::SmplhRobotPose> heldMotion;
-      const auto * motion = live_.enabled && live_.fresh() ? &liveHumanMotion_ : nullptr;
-      if(holdingHumanForControl()) { heldMotion.resize(regionNames_.size()); motion = &heldMotion; }
+      const auto * motion = smpl_ && (!live_.enabled || live_.fresh()) ? &liveHumanMotion_ : nullptr;
+      if(held && (live_.enabled || !liveHumanMotion_.empty()))
+      { heldMotion.resize(regionNames_.size()); motion = &heldMotion; }
       distanceWorker_.submit(++sequence_, next, d->time, v, vertexCount_, previous,
-                             (live_.enabled ? live_.previousPeriod : (smpl_ && next > 0 ? timestamps_[next] - timestamps_[next-1] : 1.0 / fps_)), held, d, m, surfaceGeom_, live_.enabled, motion);
+                             (live_.enabled ? live_.previousPeriod : (smpl_ && next > 0 ? timestamps_[next] - timestamps_[next-1] : 1.0 / fps_)), held, d, m, surfaceGeom_, smpl_, motion);
     }
     if(live_.enabled && SmplLiveInput::now()-liveStatusTime_ >= .2)
     {
