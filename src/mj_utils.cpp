@@ -393,7 +393,8 @@ void mujoco_create_window(MjSimImpl * mj_sim)
   // initialize visualization data structures
   auto config = [&]() -> mc_rtc::Configuration
   {
-    auto path = fmt::format("{}/mc_mujoco.yaml", USER_FOLDER);
+    auto path = mj_sim->config.mujoco_config.empty() ? fmt::format("{}/mc_mujoco.yaml", USER_FOLDER)
+                                                     : mj_sim->config.mujoco_config;
     if(fs::exists(path))
     {
       return {path};
