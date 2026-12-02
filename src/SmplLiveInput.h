@@ -32,7 +32,7 @@ public:
   bool enabled = false, valid = false, havePose = false;
   uint64_t session = 0, sequence = 0, receivedFrames = 0, rejectedFrames = 0;
   uint32_t revision = 0, poseRevision = 0;
-  double received = 0, sourceTime = 0, previousPeriod = 0;
+  double received = 0, poseReceived = 0, sourceTime = 0, previousPeriod = 0;
   std::vector<float> pose = std::vector<float>(99, 0);
   std::vector<float> vertices = std::vector<float>(6890*3, 0), previousVertices, previousPose;
   std::string error;
@@ -107,6 +107,7 @@ public:
     {
       std::copy(geometry.begin(),geometry.begin()+99,pose.begin());
       std::copy(geometry.begin()+99,geometry.end(),vertices.begin());
+      poseReceived = header.received;
       havePose = true; ++poseRevision;
     }
     valid = header.valid; session = header.session; sequence = header.sequence;
