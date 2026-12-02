@@ -1,4 +1,5 @@
 #include "mj_sim_impl.h"
+#include "SmplHumanRobot.h"
 #include "mj_utils.h"
 
 #include <algorithm>
@@ -121,8 +122,19 @@ bool MjRobot::loadGain(const std::string & path_to_pd, const std::vector<std::st
   return true;
 }
 
+static std::unique_ptr<mc_control::MCGlobalController> makeController(const MjConfiguration & config)
+{
+  static const bool registered = [] {
+    mc_rbdyn::RobotLoader::register_object("SMPLH",
+        std::function<mc_rbdyn::RobotModule *()>([] { return mc_mujoco::makeSmplHumanRobot("SMPLH"); }));
+    return true;
+  }();
+  (void)registered;
+  return std::make_unique<mc_control::MCGlobalController>(config.mc_config);
+}
+
 MjSimImpl::MjSimImpl(const MjConfiguration & config)
-: controller(std::make_unique<mc_control::MCGlobalController>(config.mc_config)), config(config)
+: controller(makeController(config)), config(config)
 {
   auto get_robot_cfg_path_local = [&](const std::string & robot_name)
   { return fs::path(mc_mujoco::USER_FOLDER) / (robot_name + ".yaml"); };
@@ -207,6 +219,15 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
   // load all robots named in mc-rtc config
   for(const auto & r : controller->robots())
   {
+    if(r.module().name == "SMPLH")
+    {
+      if(r.name() == controller->robot().name() || !config_objects.count(r.name())
+         || config_objects.at(r.name())("module", std::string{}) != "smplh")
+      {
+        throw std::runtime_error("SMPLH requires a matching secondary smplh scene object: " + r.name());
+      }
+      continue;
+    }
     const auto & robot_cfg_path = get_robot_cfg_path(r.module().name);
     if(!robot_cfg_path.empty())
     {
@@ -618,7 +639,8 @@ void MjSimImpl::setSimulationInitialState()
   mj_forward(model, data);
   smplh_bridge_.configureContactSizes(controller->controller().config());
   smplh_bridge_.configureDistanceGeometry(controller->controller().config());
-  smplh_bridge_.update(model, data);
+  updateSmplBridge();
+  syncSmplHuman();
 }
 
 void MjSimImpl::setObjectPosW(const std::string & object, const sva::PTransformd & pt)
@@ -831,6 +853,11 @@ void MjSimImpl::startSimulation()
     init_pos_[r.name] = controller->controller().robot(r.name).posW();
   }
   controller->init(init_qs_, init_pos_);
+  if(std::getenv("SMPL_NLF_ROS_TOPIC") && !std::getenv("SMPL_LIVE_PATH")
+     && !controller->controller().datastore().has("SMPLNLF::LatestPacket"))
+  {
+    throw std::runtime_error("SMPL_NLF_ROS_TOPIC requires the SMPLNLF global plugin");
+  }
   controller->running = true;
   setSimulationInitialState();
 }
@@ -1155,6 +1182,91 @@ void MjRobot::sendControl(const mjModel & model,
   }
 }
 
+void MjSimImpl::updateSmplBridge()
+{
+  if(!controller)
+  {
+    smplh_bridge_.update(model, data);
+    return;
+  }
+  using LatestPacket = std::function<std::shared_ptr<const std::vector<uint8_t>>()>;
+  const auto & store = controller->controller().datastore();
+  constexpr auto key = "SMPLNLF::LatestPacket";
+  smplh_bridge_.update(model, data, store.has(key) ? store.get<LatestPacket>(key)() : nullptr);
+}
+
+void MjSimImpl::syncSmplHuman(bool paused)
+{
+  auto & ctl = controller->controller();
+  const auto & joints = smplh_bridge_.skeletonJoints();
+  if(joints.empty()) { return; }
+  const auto & live = smplh_bridge_.liveInput();
+  const bool acquired = smplh_bridge_.skeletonPoseAcquired();
+  const bool fresh = smplh_bridge_.skeletonPoseFresh();
+  const auto sample = smplh_bridge_.skeletonVelocitySample();
+  const bool velocityValid = !paused && sample.period > 0;
+  for(const auto & robot : ctl.robots())
+  {
+    if(robot.module().name != "SMPLH") { continue; }
+    auto apply = [&](mc_rbdyn::Robot & output) {
+      for(size_t i = 0; i < joints.size(); ++i)
+      {
+        const int id = joints[i];
+        const auto * q = data->qpos + model->jnt_qposadr[id];
+        const auto index = i == 0 ? 0 : output.jointIndexByName("smplh_joint_" + std::to_string(i));
+        auto & alpha = output.alpha()[index];
+        std::fill(alpha.begin(), alpha.end(), 0.);
+        if(i == 0)
+        {
+          output.q()[index] = {q[3], q[4], q[5], q[6], q[0], q[1], q[2]};
+        }
+        else
+        {
+          output.q()[index].assign(q, q + 4);
+        }
+        if(velocityValid)
+        {
+          const auto * current = sample.current + 3 + 4 * i;
+          const auto * previous = sample.previous + 3 + 4 * i;
+          const Eigen::Quaterniond a(previous[0], previous[1], previous[2], previous[3]);
+          const Eigen::Quaterniond b(current[0], current[1], current[2], current[3]);
+          const Eigen::AngleAxisd delta(a.conjugate() * b);
+          const Eigen::Vector3d angular = delta.axis() * delta.angle() / sample.period;
+          for(int axis = 0; axis < 3; ++axis) { alpha[axis] = angular[axis]; }
+          if(i == 0)
+          {
+            const Eigen::Vector3d linear = b.conjugate()
+                * ((Eigen::Map<const Eigen::Vector3f>(sample.current)
+                    - Eigen::Map<const Eigen::Vector3f>(sample.previous)).cast<double>()
+                   / sample.period).eval();
+            for(int axis = 0; axis < 3; ++axis) { alpha[3 + axis] = linear[axis]; }
+          }
+        }
+      }
+      output.forwardKinematics();
+      output.forwardVelocity();
+    };
+    apply(ctl.robots().robot(robot.name()));
+    apply(ctl.realRobots().robot(robot.name()));
+    apply(ctl.outputRobots().robot(robot.name()));
+    apply(ctl.outputRealRobots().robot(robot.name()));
+    mc_rtc::Configuration status;
+    status.add("acquired", acquired);
+    status.add("fresh", fresh);
+    status.add("held", acquired && !fresh);
+    status.add("velocityValid", velocityValid);
+    status.add("session", live.session);
+    status.add("sequence", live.sequence);
+    const double age = live.enabled ? (live.poseReceived > 0 ? SmplLiveInput::now() - live.poseReceived : -1.)
+                                    : smplh_bridge_.recordedTrackingAge();
+    status.add("age", age);
+    const auto key = "SMPLHTracking::" + robot.name();
+    auto & store = ctl.datastore();
+    if(!store.has(key)) { store.make<mc_rtc::Configuration>(key); }
+    store.assign<mc_rtc::Configuration>(key, status);
+  }
+}
+
 bool MjSimImpl::controlStep()
 {
   auto interp_idx = iterCount_ % frameskip_;
@@ -1177,7 +1289,9 @@ bool MjSimImpl::controlStep()
       smplh_forces.highPassCompensation = robot->use_hp_filter_ext_torques && robot->hp_filter_ext_torques_gain < 0;
     }
     smplh_store.assign<smplh_contact::Snapshot>(smplh_contact::datastoreKey, smplh_forces);
+    syncSmplHuman();
     const bool controllerRunning = controller->run();
+    syncSmplHuman();
     if(smplh_store.has(smplh_contact::selectionDatastoreKey))
       smplh_bridge_.setContactSelection(
           smplh_store.get<smplh_contact::Selection>(smplh_contact::selectionDatastoreKey));
@@ -1251,7 +1365,7 @@ void MjSimImpl::simStep()
     smplh_bridge_.captureSelectedPointComparison(model, data, robotDofs, selected->prefix);
   }
   mj_forward(model, data);
-  smplh_bridge_.update(model, data);
+  updateSmplBridge();
   mju_zero(data->qfrc_applied, model->nv);
 
   wallclock = data->time;
@@ -1272,6 +1386,7 @@ void MjSimImpl::resetSimulation(const std::map<std::string, std::vector<double>>
     controller->running = true;
   }
   mj_resetData(model, data);
+  smplh_bridge_.resetTrackingVelocity();
   setSimulationInitialState();
   makeDatastoreCalls();
   for(auto & marker : markers)
@@ -1308,7 +1423,9 @@ bool MjSimImpl::stepSimulation()
         smplh_forces.highPassCompensation = robot->use_hp_filter_ext_torques && robot->hp_filter_ext_torques_gain < 0;
       }
       smplh_paused_store.assign<smplh_contact::Snapshot>(smplh_contact::datastoreKey, smplh_forces);
+      syncSmplHuman(true);
       controller->run();
+      syncSmplHuman(true);
       controller->running = true;
     }
     mj_sim_start_t = start_step;
