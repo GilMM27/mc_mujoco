@@ -384,6 +384,7 @@ public:
   void setRobotPosW(const std::string & robot, const sva::PTransformd & pt);
 
   void setSimulationInitialState();
+  void syncSmplHuman(bool paused = false);
 
   void saveGUISettings();
 
