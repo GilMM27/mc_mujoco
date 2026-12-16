@@ -789,6 +789,43 @@ public:
       }
     }
   }
+  const std::vector<int> & skeletonJoints() const { return joints_; }
+  const SmplLiveInput & liveInput() const { return live_; }
+  struct VelocitySample
+  {
+    const float * previous = nullptr;
+    const float * current = nullptr;
+    double period = 0;
+  };
+  VelocitySample skeletonVelocitySample() const
+  {
+    if(live_.enabled)
+    {
+      if(live_.fresh() && live_.previousPose.size() == 99 && live_.previousPeriod > 0)
+      {
+        return {live_.previousPose.data(), live_.pose.data(), live_.previousPeriod};
+      }
+      return {};
+    }
+    if(freezeFrame_ >= 0 || frame_ == 0 || frame_ >= frameCount_ || frame_ + 1 == frameCount_
+       || (smpl_ && (!validity_[frame_] || !validity_[frame_ - 1])))
+    {
+      return {};
+    }
+    const auto period = smpl_ ? timestamps_[frame_] - timestamps_[frame_ - 1] : 1. / fps_;
+    return {qpos_ + static_cast<size_t>(frame_ - 1) * nq_, qpos_ + static_cast<size_t>(frame_) * nq_, period};
+  }
+  bool skeletonPoseAcquired() const { return live_.enabled ? live_.havePose : !smpl_ || havePose_; }
+  bool skeletonPoseFresh() const { return live_.enabled ? live_.fresh() : !smpl_ || !stale_; }
+
+  void resetTrackingVelocity()
+  {
+    live_.previousPose.clear();
+    live_.previousVertices.clear();
+    live_.previousPeriod = 0;
+    liveHumanMotion_.clear();
+  }
+
   void update(mjModel * m, mjData * d)
   {
     initialize(m, d);
