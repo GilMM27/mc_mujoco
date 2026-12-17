@@ -38,7 +38,6 @@ set(mc_mujoco_lib_SRC
     mj_utils_merge_mujoco_models.cpp
     mj_sim.h
     mj_sim_impl.h
-    SmplhDistanceWorker.h
     mj_utils.h
     ${uitools_SRC}
     MujocoClient.cpp
@@ -98,7 +97,7 @@ add_library(
   ${mc_rtc-imgui-HDR}
   $<TARGET_OBJECTS:pugixml>)
 target_include_directories(mc_mujoco_lib PRIVATE ${SCH_CORE_INCLUDE_DIRS})
-target_link_libraries(mc_mujoco_lib PRIVATE fcl ${SCH_CORE_LIBRARIES} human_robot_distance_api::human_robot_distance_api)
+target_link_libraries(mc_mujoco_lib PRIVATE ${SCH_CORE_LIBRARIES})
 if(uitools_is_platform_ui_adapter)
   target_compile_definitions(mc_mujoco_lib PRIVATE USE_UI_ADAPTER)
 endif()

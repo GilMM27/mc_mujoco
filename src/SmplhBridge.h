@@ -1,6 +1,5 @@
 #pragma once
 #include <mujoco/mujoco.h>
-#include "SmplhDistanceWorker.h"
 #include "SmplhContactForces.h"
 #include "SmplLiveInput.h"
 #include <sys/mman.h>
@@ -40,10 +39,6 @@ class SmplhBridge
   SmplLiveInput live_;
   bool liveHoldForControl_ = false;
   double liveStatusTime_ = -1;
-  double visualMaxSampleAge_ = 0.25;
-  double simulationTime_ = 0;
-  mjData * livePreviousData_ = nullptr;
-  std::vector<mc_mujoco::SmplhRobotPose> liveHumanMotion_;
   bool smpl_ = false, stale_ = false, havePose_ = false;
   std::vector<double> timestamps_;
   std::vector<uint8_t> validity_;
@@ -72,13 +67,6 @@ class SmplhBridge
   }
 
   std::vector<std::string> regionNames_;
-  std::vector<std::vector<uint32_t>> regionFaceIds_;
-  mc_mujoco::SmplhDistanceWorker distanceWorker_;
-  std::uint64_t sequence_ = 0;
-  unsigned int steps_ = 0, distanceEvery_ = 25;
-  bool distanceEnabled_ = true;
-  std::string distanceGeometry_ = "mesh";
-  bool distanceGeometryConfigured_ = false;
   bool contactsEnabled_ = true;
   mjData * contactData_ = nullptr;
   std::vector<std::pair<int, int>> contactBodies_; // target mocap id, skeleton body id
@@ -98,42 +86,6 @@ class SmplhBridge
   bool contactBodiesPlaced_ = false;
   int lastContactCount_ = 0;
   double lastContactDepth_ = 0;
-
-  void updateHumanMotion(const mjModel * m, const mjData * d, const float * previousPose, double period)
-  {
-    liveHumanMotion_.clear();
-    if(!previousPose || !(period > 0) || !std::isfinite(period)) return;
-    if(!livePreviousData_) livePreviousData_ = mj_makeData(m);
-    if(!livePreviousData_) throw std::runtime_error("Cannot allocate previous live human kinematics");
-    mju_copy(livePreviousData_->qpos, d->qpos, m->nq);
-    for(size_t joint = 0, offset = 0; joint < joints_.size(); ++joint)
-    {
-      auto * target = livePreviousData_->qpos + m->jnt_qposadr[joints_[joint]];
-      const int count = joint ? 4 : 7;
-      for(int k = 0; k < count; ++k) target[k] = previousPose[offset+k];
-      if(joint == 0)
-      {
-        mjtNum position[3], orientation[4];
-        const auto * rotation = m->body_quat + 4*surfaceBody_;
-        mju_rotVecQuat(position,target,rotation);
-        mju_add3(target,position,m->body_pos+3*surfaceBody_);
-        mju_mulQuat(orientation,rotation,target+3);mju_copy4(target+3,orientation);
-      }
-      offset += count;
-    }
-    mj_kinematics(m,livePreviousData_);
-    for(const auto & name : regionNames_)
-    {
-      const int body = m->geom_bodyid[contactGeomByRegion_.at(name)];
-      mc_mujoco::SmplhRobotPose motion;
-      const Eigen::Map<const Eigen::Vector3d> current(d->xpos+3*body), previous(livePreviousData_->xpos+3*body);
-      const Eigen::Map<const Eigen::Matrix<double,3,3,Eigen::RowMajor>> currentRotation(d->xmat+9*body), previousRotation(livePreviousData_->xmat+9*body);
-      motion.body_linear_velocity = (current-previous)/period;
-      const Eigen::AngleAxisd delta(currentRotation*previousRotation.transpose());
-      motion.body_angular_velocity = delta.axis()*delta.angle()/period;
-      liveHumanMotion_.push_back(motion);
-    }
-  }
 
   void configureContacts(mjModel * m)
   {
@@ -309,7 +261,6 @@ class SmplhBridge
       regionNames_.emplace_back(name);
       std::vector<uint32_t> ids(count); std::memcpy(ids.data(), cursor, 4ull * count); cursor += 4 * count;
       for(auto id : ids) if(id >= faceCount_) throw std::runtime_error("SMPL-H region face index out of range");
-      regionFaceIds_.push_back(std::move(ids));
     }
     if(smpl_)
     {
@@ -331,7 +282,6 @@ class SmplhBridge
     vertices_ = qpos_ + static_cast<size_t>(frameCount_) * nq_;
     faces_ = reinterpret_cast<const uint32_t *>(vertices_ + static_cast<size_t>(frameCount_) * vertexCount_ * 3);
     const char * every = std::getenv("SMPLH_DISTANCE_EVERY");
-    if(every) distanceEvery_ = std::max(1, std::atoi(every));
     int geom = find(m, mjOBJ_GEOM, "smplh_surface");
     surfaceGeom_ = geom;
     surfaceBody_ = m->geom_bodyid[geom];
@@ -365,10 +315,6 @@ class SmplhBridge
       freezeFrame_ = static_cast<int>(value);
     }
     const char * prefix = std::getenv("SMPLH_ROBOT_PREFIX");
-    const char * groupText = std::getenv("SMPLH_ROBOT_GROUP");
-    int group = groupText ? std::atoi(groupText) : 2;
-    distanceEnabled_ = !(std::getenv("SMPLH_DISTANCE_DISABLE")
-                         && std::string(std::getenv("SMPLH_DISTANCE_DISABLE")) == "1");
     if(smpl_)
     {
       if(std::getenv("SMPL_STATIONARY_ROBOT") && std::string(std::getenv("SMPL_STATIONARY_ROBOT")) == "1")
@@ -385,58 +331,15 @@ class SmplhBridge
         }
       }
       contactsEnabled_ = false;
-      // Preserve the legacy SMPL_DISTANCE_GEOMETRY comparison setting only
-      // when no controller SSMPFL geometry was selected.
-      if(!distanceGeometryConfigured_)
-      {
-        const char * comparison = std::getenv("SMPL_DISTANCE_GEOMETRY");
-        distanceGeometry_ = comparison ? comparison : "collision";
-      }
-      if(distanceGeometry_ != "mesh" && distanceGeometry_ != "collision")
-        throw std::runtime_error("SMPL_DISTANCE_GEOMETRY must be mesh or collision");
       for(const auto & name : regionNames_)
         contactGeomByRegion_[name] = find(m, mjOBJ_GEOM, "smpl_capsule_" + name);
     }
     else configureContacts(m);
-    if(distanceEnabled_)
-    {
-      std::vector<int> capsuleGeoms;
-      if(distanceGeometry_ == "collision")
-      {
-        if(!contactsEnabled_ && !smpl_)
-          throw std::runtime_error("SSMPFL.SeparationGeometry=collision requires SMPLH_CONTACT_MODE to be enabled");
-        for(const auto & name : regionNames_)
-        {
-          const auto found = contactGeomByRegion_.find(name);
-          if(found == contactGeomByRegion_.end())
-            throw std::runtime_error("Missing SMPL-H contact capsule for distance region: " + name);
-          capsuleGeoms.push_back(found->second);
-        }
-      }
-      distanceWorker_.configure(m, regionFaceIds_, regionNames_, faces_, prefix ? prefix : "kinova_", group,
-                                true, capsuleGeoms);
-    }
   }
 
 public:
   SmplhBridge() = default;
   SmplhBridge(const SmplhBridge &) = delete;
-  template<typename Config>
-  void configureDistanceGeometry(const Config & controllerConfig)
-  {
-    if(initialized_) throw std::runtime_error("Configure SMPL-H separation geometry before playback initialization");
-    distanceGeometryConfigured_ = controllerConfig.has("SSMPFL");
-    distanceGeometry_ = distanceGeometryConfigured_ ? "collision" : "mesh";
-    if(distanceGeometryConfigured_)
-    {
-      controllerConfig("SSMPFL")("SeparationGeometry", distanceGeometry_);
-      controllerConfig("SSMPFL")("MaxSampleAgeSeconds", visualMaxSampleAge_);
-    }
-    if(distanceGeometry_ != "mesh" && distanceGeometry_ != "collision")
-      throw std::runtime_error("SSMPFL.SeparationGeometry must be mesh or collision");
-    if(!std::isfinite(visualMaxSampleAge_) || visualMaxSampleAge_ <= 0)
-      throw std::runtime_error("SSMPFL.MaxSampleAgeSeconds must be positive and finite");
-  }
   template<typename Config>
   void configureContactSizes(const Config & controllerConfig)
   {
@@ -496,7 +399,6 @@ public:
   ~SmplhBridge()
   {
     if(contactData_) mj_deleteData(contactData_);
-    if(livePreviousData_) mj_deleteData(livePreviousData_);
     if(mapping_ != MAP_FAILED) munmap(mapping_, bytes_);
     if(fd_ >= 0) close(fd_);
   }
@@ -790,6 +692,7 @@ public:
     }
   }
   const std::vector<int> & skeletonJoints() const { return joints_; }
+  uint32_t skeletonFrame() const { return frame_; }
   const SmplLiveInput & liveInput() const { return live_; }
   struct VelocitySample
   {
@@ -823,7 +726,6 @@ public:
     live_.previousPose.clear();
     live_.previousVertices.clear();
     live_.previousPeriod = 0;
-    liveHumanMotion_.clear();
   }
 
   void update(mjModel * m, mjData * d)
@@ -832,7 +734,6 @@ public:
     holdStationaryRobot(m, d);
     if(mapping_ == MAP_FAILED) return;
     if(!std::isfinite(d->time) || d->time < 0) return;
-    simulationTime_ = d->time;
     uint64_t index = static_cast<uint64_t>(std::floor(d->time * fps_ + 1e-9));
     uint32_t next = freezeFrame_ >= 0 ? static_cast<uint32_t>(freezeFrame_)
                   : loop_ ? index % frameCount_ : static_cast<uint32_t>(std::min<uint64_t>(index, frameCount_ - 1));
@@ -881,20 +782,6 @@ public:
     // Restore its cached pose even while a frame is held (including freeze
     // and the final frame), or its geoms fall below the fixed display mesh.
     mj_forward(m, d);
-    if(smpl_ && next != frame_)
-    {
-      const float * previousPose = nullptr;
-      double period = 0;
-      if(live_.enabled)
-      {
-        if(live_.valid && live_.previousPose.size() == nq_)
-        { previousPose = live_.previousPose.data(); period = live_.previousPeriod; }
-      }
-      else if(next > 0 && frame_ != UINT32_MAX && next > frame_
-              && validity_[next] && validity_[next-1])
-      { previousPose = qpos_ + static_cast<size_t>(next-1) * nq_; period = timestamps_[next] - timestamps_[next-1]; }
-      updateHumanMotion(m, d, previousPose, period);
-    }
     if(next != frame_)
     {
       int va = m->mesh_vertadr[mesh_], na = m->mesh_normaladr[mesh_];
@@ -920,30 +807,11 @@ public:
     // displayed mesh otherwise retains the OBJ center offset above the proxies.
     mju_copy3(d->geom_xpos + 3 * surfaceGeom_, d->xpos + 3 * surfaceBody_);
     mju_copy(d->geom_xmat + 9 * surfaceGeom_, d->xmat + 9 * surfaceBody_, 9);
-    if(distanceEnabled_ && (!smpl_ || (havePose_ && (live_.enabled || !stale_))) && (++steps_ % distanceEvery_ == 0 || sequence_ == 0))
-    {
-      const bool held = live_.enabled ? (!live_.fresh() || holdingHumanForControl()) : (freezeFrame_ >= 0 || (smpl_ ? next == frameCount_ - 1 : (!loop_ && index >= frameCount_ - 1)));
-      // Backward material-vertex difference at the cache frame interval. No
-      // future frame is accessed; the first/loop-wrap frame has no estimate.
-      const float * previous = live_.enabled
-          ? (live_.previousVertices.empty() ? nullptr : live_.previousVertices.data())
-          : (!held && next > 0 && (!smpl_ || validity_[next-1])
-             ? vertices_ + static_cast<size_t>(next - 1) * vertexCount_ * 3 : nullptr);
-      // In explicit simulation hold mode the modeled human is stationary;
-      // these are model velocities, not new measurements of the real person.
-      std::vector<mc_mujoco::SmplhRobotPose> heldMotion;
-      const auto * motion = smpl_ && (!live_.enabled || live_.fresh()) ? &liveHumanMotion_ : nullptr;
-      if(held && (live_.enabled || !liveHumanMotion_.empty()))
-      { heldMotion.resize(regionNames_.size()); motion = &heldMotion; }
-      distanceWorker_.submit(++sequence_, next, d->time, v, vertexCount_, previous,
-                             (live_.enabled ? live_.previousPeriod : (smpl_ && next > 0 ? timestamps_[next] - timestamps_[next-1] : 1.0 / fps_)), held, d, m, surfaceGeom_, smpl_, motion);
-    }
     if(live_.enabled && SmplLiveInput::now()-liveStatusTime_ >= .2)
     {
       liveStatusTime_ = SmplLiveInput::now();
       if(const char * path = std::getenv("SMPL_LIVE_STATUS_PATH"))
       {
-        const auto sample = snapshot();
         const std::string temporary = std::string(path)+".tmp";
         std::ofstream status(temporary);
         status << "{\"received_frames\":" << live_.receivedFrames
@@ -951,110 +819,20 @@ public:
                << ",\"source_time_s\":" << live_.sourceTime
                << ",\"source_age_s\":" << (live_.received > 0 ? SmplLiveInput::now()-live_.received : -1)
                << ",\"stale\":" << (stale_ ? "true" : "false")
-               << ",\"snapshot_ready\":" << (sample.ready ? "true" : "false")
-               << ",\"distance_geometry\":\"" << distanceGeometry_ << "\""
-               << ",\"distance_total_pairs\":" << sample.total_pairs
-               << ",\"distance_sequence\":" << sample.sequence
-               << ",\"distance_age_s\":" << d->time - sample.sample_simulation_time
-               << ",\"distance_query_s\":" << sample.worker_duration_seconds
-               << ",\"geometry_ready\":" << (visualSnapshot().ready ? "true" : "false")
                << ",\"human_pose_held\":" << (humanPoseHeld() ? "true" : "false")
                << ",\"controller_hold_policy\":" << (liveHoldForControl_ ? "true" : "false")
-               << ",\"controller_using_held_pose\":" << ((holdingHumanForControl() || (sample.ready && sample.motion_frame < frame_)) ? "true" : "false")
-               << ",\"snapshot_frame\":" << sample.motion_frame
+               << ",\"controller_using_held_pose\":" << (holdingHumanForControl() ? "true" : "false")
                << ",\"rejected_frames\":" << live_.rejectedFrames
                << ",\"root_position_m\":[" << live_.pose[0] << ',' << live_.pose[1] << ',' << live_.pose[2] << "]}\n";
         status.close(); std::rename(temporary.c_str(),path);
       }
     }
   }
-  human_robot_distance::Snapshot snapshot() const
-  {
-    auto result = distanceWorker_.latest();
-    // The distance worker runs asynchronously. In live hold mode, keep its last
-    // completed geometry usable while it computes distances for a newer pose.
-    // The controller still checks sample age and robot witness agreement.
-    const bool pendingLivePose = live_.enabled && liveHoldForControl_ && havePose_
-                              && result.ready && result.motion_frame < frame_;
-    if(smpl_ && (!havePose_ || (result.motion_frame != frame_ && !pendingLivePose)
-       || ((!live_.enabled || !liveHoldForControl_) && (stale_ || (live_.enabled && !live_.fresh()))))) result.ready = false;
-    if(holdingHumanForControl() || pendingLivePose)
-    {
-      result.playback_frozen = true;
-      for(auto & region : result.regions)
-      {
-        region.human_velocity = {0,0,0};
-        region.human_velocity_valid = true;
-      }
-    }
-    return result;
-  }
   bool holdingHumanForControl() const
   {
-    return live_.enabled && liveHoldForControl_ && live_.havePose && (!live_.fresh() || liveHumanMotion_.empty());
+    return live_.enabled && liveHoldForControl_ && live_.havePose && (!live_.fresh() || live_.previousPose.empty());
   }
-  bool controlHoldEnabled() const { return liveHoldForControl_; }
-  const std::string & distanceGeometry() const { return distanceGeometry_; }
   bool humanPoseHeld() const { return live_.enabled && live_.havePose && !live_.fresh(); }
-  human_robot_distance::Snapshot visualSnapshot() const
-  {
-    if(!live_.enabled) return snapshot();
-    auto result = distanceWorker_.latest();
-    // Keep the last completed overlay during a live pose handoff only while
-    // its distance sample is within the controller's configured age limit.
-    const bool pendingLivePose = liveHoldForControl_ && result.ready && result.motion_frame < frame_;
-    const double age = simulationTime_ - result.sample_simulation_time;
-    if(!havePose_ || (result.motion_frame != frame_ && !pendingLivePose)
-       || !std::isfinite(age) || age < 0 || age > visualMaxSampleAge_) result.ready = false;
-    return result;
-  }
-  void renderDistanceOverlay(mjvScene * scene) const
-  {
-    if(!distanceEnabled_ || !scene) return;
-    const auto distances = visualSnapshot();
-    if(!distances.ready) return;
-    const mjtNum geomSize[3] = {0.012, 0.024, 0.03};
-    const mjtNum identity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-    const mjtNum origin[3] = {0, 0, 0};
-    const float humanColor[4] = {0.1f, 0.9f, 1.0f, 1.0f};
-    const float robotColor[4] = {1.0f, 0.55f, 0.1f, 1.0f};
-    const bool held = humanPoseHeld();
-    const float arrowColor[4] = {held ? 1.0f : .25f, held ? .65f : 1.0f, held ? .1f : .35f, 1.0f};
-    // Keep one visible arrow per human region; the worker still publishes and
-    // constrains all region/link pairs.
-    std::map<std::string, const human_robot_distance::RegionDistance *> closest;
-    for(const auto & region : distances.regions)
-    {
-      auto & chosen = closest[region.region];
-      if(!chosen || region.distance < chosen->distance) chosen = &region;
-    }
-    for(const auto & entry : closest)
-    {
-      const auto & region = *entry.second;
-      if(!region.closest_points_valid || scene->ngeom + 3 > scene->maxgeom) continue;
-      mjtNum human[3], robot[3];
-      for(int axis = 0; axis < 3; ++axis)
-      {
-        human[axis] = region.human_point[axis];
-        robot[axis] = region.robot_point[axis];
-      }
-      const int humanId = scene->ngeom++;
-      mjv_initGeom(&scene->geoms[humanId], mjGEOM_SPHERE, geomSize, human, identity, humanColor);
-      scene->geoms[humanId].category = mjCAT_DECOR;
-      scene->geomorder[humanId] = humanId;
-      const int robotId = scene->ngeom++;
-      mjv_initGeom(&scene->geoms[robotId], mjGEOM_SPHERE, geomSize, robot, identity, robotColor);
-      scene->geoms[robotId].category = mjCAT_DECOR;
-      scene->geomorder[robotId] = robotId;
-      const int arrowId = scene->ngeom++;
-      mjv_initGeom(&scene->geoms[arrowId], mjGEOM_ARROW, geomSize, origin, identity, arrowColor);
-      mjv_connector(&scene->geoms[arrowId], mjGEOM_ARROW, 0.006, human, robot);
-      // The MuJoCo arrow mesh reaches half of the connector's stored length.
-      scene->geoms[arrowId].size[2] *= 2.0f;
-      scene->geoms[arrowId].category = mjCAT_DECOR;
-      scene->geomorder[arrowId] = arrowId;
-    }
-  }
   void upload(const mjModel * m, mjrContext * context)
   {
     if(dirty_) { mjr_uploadMesh(m, context, mesh_); dirty_=false; }

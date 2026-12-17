@@ -638,7 +638,6 @@ void MjSimImpl::setSimulationInitialState()
   }
   mj_forward(model, data);
   smplh_bridge_.configureContactSizes(controller->controller().config());
-  smplh_bridge_.configureDistanceGeometry(controller->controller().config());
   smplh_bridge_.update(model, data);
   syncSmplHuman();
 }
@@ -670,18 +669,6 @@ void MjSimImpl::setRobotPosW(const std::string & robot, const sva::PTransformd &
 void MjSimImpl::makeDatastoreCalls()
 {
   auto & ds = controller->controller().datastore();
-  if(std::getenv("SMPLH_CACHE"))
-  {
-    constexpr auto ownerKey = "HumanRobotDistance::Provider";
-    if(ds.has(ownerKey) && ds.get<std::string>(ownerKey) != "mc_mujoco_recorded_human")
-      throw std::runtime_error("A different human distance provider already owns the datastore");
-    if(!ds.has(ownerKey))
-    {
-      if(ds.has(human_robot_distance::datastoreKey))
-        throw std::runtime_error("Human distance snapshot already exists without playback ownership");
-      ds.make<std::string>(ownerKey, "mc_mujoco_recorded_human");
-    }
-  }
   for(auto & o : objects)
   {
     ds.make_call(o.name + "::SetPosW", [this, name = o.name](const sva::PTransformd & pt) { setObjectPosW(name, pt); });
@@ -1256,11 +1243,6 @@ bool MjSimImpl::controlStep()
     pending_body_forces_.clear();
     // run the controller
     auto & smplh_store = controller->controller().datastore();
-    if(std::getenv("SMPLH_CACHE"))
-    {
-      if(!smplh_store.has(human_robot_distance::datastoreKey)) smplh_store.make<human_robot_distance::Snapshot>(human_robot_distance::datastoreKey);
-      smplh_store.assign<human_robot_distance::Snapshot>(human_robot_distance::datastoreKey, smplh_bridge_.snapshot());
-    }
     if(!smplh_store.has(smplh_contact::datastoreKey)) smplh_store.make<smplh_contact::Snapshot>(smplh_contact::datastoreKey);
     auto smplh_forces = smplh_bridge_.contactForces();
     if(const auto * robot = contactRobot())
@@ -1390,11 +1372,6 @@ bool MjSimImpl::stepSimulation()
     {
       controller->running = false;
       auto & smplh_paused_store = controller->controller().datastore();
-      if(std::getenv("SMPLH_CACHE"))
-      {
-        if(!smplh_paused_store.has(human_robot_distance::datastoreKey)) smplh_paused_store.make<human_robot_distance::Snapshot>(human_robot_distance::datastoreKey);
-        smplh_paused_store.assign<human_robot_distance::Snapshot>(human_robot_distance::datastoreKey, smplh_bridge_.snapshot());
-      }
       if(!smplh_paused_store.has(smplh_contact::datastoreKey)) smplh_paused_store.make<smplh_contact::Snapshot>(smplh_contact::datastoreKey);
       auto smplh_forces = smplh_bridge_.contactForces();
       if(const auto * robot = contactRobot())
@@ -1465,7 +1442,6 @@ void MjSimImpl::updateScene()
   smplh_bridge_.upload(model, &context);
 #endif
   mjv_updateScene(model, data, &options, &pert, &camera, mjCAT_ALL, &scene);
-  smplh_bridge_.renderDistanceOverlay(&scene);
 
   if(client)
   {
@@ -1539,25 +1515,10 @@ bool MjSimImpl::render()
     int smplh_contacts = 0; double smplh_penetration = 0;
     smplh_bridge_.latestContactStats(smplh_contacts, smplh_penetration);
     ImGui::Text("SMPL-H contacts: %d | deepest %.1f mm", smplh_contacts, 1000.0 * smplh_penetration);
-    const auto smplh_distance = smplh_bridge_.visualSnapshot();
     if(smplh_bridge_.holdingHumanForControl())
       ImGui::Text("Human pose: HELD for control | modeled human velocity zero");
     else if(smplh_bridge_.humanPoseHeld())
       ImGui::Text("Human pose: HELD at last observation | controller input stale");
-    if(smplh_distance.ready)
-      ImGui::Text("SMPL-H sample %llu | age %.1f ms | query %.1f ms | pairs %llu/%llu\nprep %.1f ms | collide %.1f ms | distance %.1f ms | SCH %.1f ms (%llu pruned) | %s",
-                   static_cast<unsigned long long>(smplh_distance.sequence),
-                   1000.0 * (data->time - smplh_distance.sample_simulation_time),
-                   1000.0 * smplh_distance.worker_duration_seconds,
-                   static_cast<unsigned long long>(smplh_distance.queried_pairs),
-                   static_cast<unsigned long long>(smplh_distance.total_pairs),
-                   1000.0 * smplh_distance.preparation_duration_seconds,
-                   1000.0 * smplh_distance.collision_duration_seconds,
-                   1000.0 * smplh_distance.distance_duration_seconds,
-                   1000.0 * smplh_distance.sch_duration_seconds,
-                   static_cast<unsigned long long>(smplh_distance.sch_pruned_pairs),
-                   smplh_distance.approximate ? "approximate" : "exact");
-    else ImGui::Text("SMPL-H distance sample: waiting");
     if(ImGui::Checkbox("Sync with real-time", &config.sync_real_time))
     {
       if(config.sync_real_time)
