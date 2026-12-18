@@ -8,12 +8,11 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
-#include <sys/stat.h>
+#include <memory>
 #include <time.h>
 #include <vector>
 
-// Local latest-frame mailbox. Writers publish a complete regular file by rename.
-// No socket wait or fitting work runs on the simulation thread.
+// Validate the newest ROS pose packet supplied by the mc_rtc plugin.
 class SmplLiveInput
 {
 #pragma pack(push, 1)
@@ -23,10 +22,9 @@ class SmplLiveInput
     uint32_t valid, vertices; char identity[64];
   };
 #pragma pack(pop)
-  std::string path_, identity_;
+  std::string identity_;
   double lastPoll_ = -1, timeout_ = .5;
-  ino_t inode_ = 0;
-  timespec modified_{};
+  std::shared_ptr<const std::vector<uint8_t>> lastPacket_;
   bool seen_ = false;
 public:
   bool enabled = false, valid = false, havePose = false;
@@ -44,10 +42,10 @@ public:
   }
   void configure(const std::string & cache, bool smpl)
   {
-    const char * path = std::getenv("SMPL_LIVE_PATH");
-    if(!path) return;
+    const char * topic = std::getenv("SMPL_NLF_ROS_TOPIC");
+    if(!topic) return;
+    if(!*topic) throw std::runtime_error("SMPL_NLF_ROS_TOPIC must be nonempty");
     if(!smpl) throw std::runtime_error("Live SMPL requires a version-2 SMPL cache");
-    path_ = path;
     std::ifstream file(std::filesystem::path(cache).parent_path()/"live_identity.txt");
     file >> identity_;
     if(identity_.size() != 64) throw std::runtime_error("Missing live cache identity; initialize smpl_nlf.live first");
@@ -64,22 +62,21 @@ public:
     const double age = now() - received;
     return enabled && havePose && valid && age >= 0 && age <= timeout_;
   }
-  bool poll()
+  bool poll(const std::shared_ptr<const std::vector<uint8_t>> & packet)
   {
     if(!enabled) return false;
     const double current = now();
     if(current-lastPoll_ < .01) return false;
     lastPoll_ = current;
-    struct stat info{};
-    if(stat(path_.c_str(), &info) || !S_ISREG(info.st_mode) || (seen_ && info.st_ino == inode_ && info.st_mtim.tv_sec == modified_.tv_sec && info.st_mtim.tv_nsec == modified_.tv_nsec)) return false;
+    if(!packet || packet == lastPacket_) return false;
+    lastPacket_ = packet;
     constexpr size_t payload = (99 + 6890*3)*sizeof(float);
-    if(info.st_size != static_cast<off_t>(sizeof(Header)+payload))
+    if(packet->size() != sizeof(Header) + payload)
     { error = "Invalid live packet length"; ++rejectedFrames; return false; }
-    std::ifstream stream(path_, std::ios::binary);
-    Header header{}; std::vector<float> geometry(99 + 6890*3);
-    stream.read(reinterpret_cast<char *>(&header), sizeof(header));
-    stream.read(reinterpret_cast<char *>(geometry.data()), payload);
-    if(!stream || stream.peek() != std::char_traits<char>::eof()) return false;
+    Header header{};
+    std::vector<float> geometry(99 + 6890*3);
+    std::memcpy(&header, packet->data(), sizeof(header));
+    std::memcpy(geometry.data(), packet->data() + sizeof(header), payload);
     if(std::memcmp(header.magic,"SMPLLV1\0",8) || header.vertices != 6890 || header.valid > 1
        || std::string(header.identity,64) != identity_ || !std::isfinite(header.sourceTime)
        || header.sourceTime < 0 || !std::isfinite(header.received) || header.received <= 0 || header.received > current+.1)
@@ -112,7 +109,7 @@ public:
     }
     valid = header.valid; session = header.session; sequence = header.sequence;
     received = header.received; sourceTime = header.sourceTime;
-    inode_ = info.st_ino; modified_ = info.st_mtim; seen_ = true; ++revision; ++receivedFrames; error.clear();
+    seen_ = true; ++revision; ++receivedFrames; error.clear();
     return true;
   }
 };

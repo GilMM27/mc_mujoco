@@ -728,7 +728,7 @@ public:
     live_.previousPeriod = 0;
   }
 
-  void update(mjModel * m, mjData * d)
+  void update(mjModel * m, mjData * d, const std::shared_ptr<const std::vector<uint8_t>> & packet = {})
   {
     initialize(m, d);
     holdStationaryRobot(m, d);
@@ -742,7 +742,7 @@ public:
       next = freezeFrame_ >= 0 ? static_cast<uint32_t>(freezeFrame_) : recordedFrame(d->time);
       if(live_.enabled)
       {
-        live_.poll(); next = live_.poseRevision;
+        live_.poll(packet); next = live_.poseRevision;
         stale_ = !live_.fresh(); havePose_ = live_.havePose;
       }
       else

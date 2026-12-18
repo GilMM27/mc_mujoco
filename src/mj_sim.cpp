@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -638,7 +639,7 @@ void MjSimImpl::setSimulationInitialState()
   }
   mj_forward(model, data);
   smplh_bridge_.configureContactSizes(controller->controller().config());
-  smplh_bridge_.update(model, data);
+  updateSmplBridge();
   syncSmplHuman();
 }
 
@@ -814,6 +815,10 @@ void MjSimImpl::startSimulation()
 {
   if(!config.with_controller)
   {
+    if(std::getenv("SMPL_NLF_ROS_TOPIC"))
+    {
+      throw std::runtime_error("Live SMPL requires the mc_rtc SMPLNLF plugin");
+    }
     setSimulationInitialState();
     controller.reset();
     return;
@@ -840,6 +845,10 @@ void MjSimImpl::startSimulation()
     init_pos_[r.name] = controller->controller().robot(r.name).posW();
   }
   controller->init(init_qs_, init_pos_);
+  if(std::getenv("SMPL_NLF_ROS_TOPIC") && !controller->controller().datastore().has("SMPLNLF::LatestPacket"))
+  {
+    throw std::runtime_error("SMPL_NLF_ROS_TOPIC requires the SMPLNLF global plugin");
+  }
   controller->running = true;
   setSimulationInitialState();
 }
@@ -1164,6 +1173,21 @@ void MjRobot::sendControl(const mjModel & model,
   }
 }
 
+void MjSimImpl::updateSmplBridge()
+{
+  using LatestPacket = std::function<std::shared_ptr<const std::vector<uint8_t>>()>;
+  constexpr auto key = "SMPLNLF::LatestPacket";
+  if(controller && std::getenv("SMPL_NLF_ROS_TOPIC"))
+  {
+    const auto & store = controller->controller().datastore();
+    smplh_bridge_.update(model, data, store.get<LatestPacket>(key)());
+  }
+  else
+  {
+    smplh_bridge_.update(model, data);
+  }
+}
+
 void MjSimImpl::syncSmplHuman(bool paused)
 {
   auto & ctl = controller->controller();
@@ -1327,7 +1351,7 @@ void MjSimImpl::simStep()
     smplh_bridge_.captureSelectedPointComparison(model, data, robotDofs, selected->prefix);
   }
   mj_forward(model, data);
-  smplh_bridge_.update(model, data);
+  updateSmplBridge();
   mju_zero(data->qfrc_applied, model->nv);
 
   wallclock = data->time;
