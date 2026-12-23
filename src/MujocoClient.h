@@ -6,6 +6,9 @@
 #include "imgui.h"
 #include "mujoco.h"
 
+#include <chrono>
+#include <map>
+
 #ifdef USE_UI_ADAPTER
 #  include "platform_ui_adapter.h"
 #endif
@@ -33,6 +36,16 @@ struct MujocoClient : public mc_rtc::imgui::Client
   void draw3D();
 
   void updateScene(mjvScene & scene);
+
+  struct MeasuredRobot
+  {
+    std::vector<std::string> parameters;
+    std::vector<std::vector<double>> q;
+    sva::PTransformd posW;
+    std::chrono::steady_clock::time_point received;
+  };
+
+  std::map<std::string, MeasuredRobot> measuredRobots;
 
   bool show_visuals = true;
 
@@ -79,6 +92,11 @@ struct MujocoClient : public mc_rtc::imgui::Client
                        mc_rtc::gui::Color & color_) noexcept;
 
 protected:
+  void robot(const ElementId & id,
+             const std::vector<std::string> & parameters,
+             const std::vector<std::vector<double>> & q,
+             const sva::PTransformd & posW) override;
+
   void point3d(const ElementId & id,
                const ElementId & requestId,
                bool ro,

@@ -160,7 +160,11 @@ install(
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib)
 
-install(FILES mj_sim.h mj_configuration.h SmplhContactForces.h DESTINATION include/mc_mujoco)
+add_robot(smplh_robot SmplHumanRobotModule.cpp)
+target_include_directories(smplh_robot PRIVATE ${MUJOCO_INCLUDE_DIR} ${MUJOCO_ROOT_INCLUDE_DIR} ${SCH_CORE_INCLUDE_DIRS})
+target_link_libraries(smplh_robot PRIVATE ${LIB_MUJOCO} ${SCH_CORE_LIBRARIES})
+
+install(FILES mj_sim.h mj_configuration.h SmplhContactForces.h SmplLiveInput.h DESTINATION include/mc_mujoco)
 
 install(
   TARGETS mc_mujoco_lib

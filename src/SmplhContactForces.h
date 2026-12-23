@@ -11,8 +11,25 @@ inline constexpr std::array<const char *, 14> regions = {
     "torso", "head", "left_upper_arm", "left_forearm", "left_hand",
     "right_upper_arm", "right_forearm", "right_hand", "left_thigh",
     "left_lower_leg", "left_foot", "right_thigh", "right_lower_leg", "right_foot"};
+struct Witness
+{
+  std::string body;
+  double distance = -1;
+  std::array<double, 3> robot{}, local{}, plate{}, velocity{}, normal{};
+};
+struct Fixture
+{
+  bool enabled = false;
+  size_t region = 0;
+  double displacement = 0, velocity = 0, spring = 0, damping = 0, travel = 0;
+  int contacts = 0;
+  bool unexpected = false;
+  std::array<double, 3> face{}, axis{};
+  std::array<Witness, 7> witnesses{};
+};
 struct Snapshot
 {
+  Fixture fixture;
   bool valid = false;
   double time = 0;
   std::array<double, 14> positiveNormalSumN{};

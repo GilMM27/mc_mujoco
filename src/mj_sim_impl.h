@@ -179,6 +179,9 @@ struct MjRobot
 
   /** Transform from index in mj_mot_names to index in mbc, -1 if not in mbc */
   std::vector<int> mj_to_mbc;
+  /** Module parameters used to validate the joint ordering of GUI robot messages. */
+  std::vector<std::string> module_parameters;
+  std::chrono::steady_clock::time_point measured_pose_received{};
   /** True when the corresponding controlled joint is an active gripper joint */
   std::vector<bool> mj_is_gripper_joint;
   /** Command send to mujoco */
@@ -362,6 +365,7 @@ public:
 
   bool stepSimulation();
 
+  void updateMeasuredRobots();
   void updateScene();
 
   bool render();
