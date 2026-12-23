@@ -655,6 +655,9 @@ void MjSimImpl::setSimulationInitialState()
   }
   mj_forward(model, data);
   smplh_bridge_.configureContactSizes(controller->controller().config());
+  humanKalman_.configure(controller->controller().config());
+  if(std::getenv("SMPL_NLF_ROS_TOPIC"))
+    humanKalman_.addLogEntries(controller->controller().logger(), smplh_bridge_.liveInput());
   updateSmplBridge();
   syncSmplHuman();
 }
@@ -1209,7 +1212,10 @@ void MjSimImpl::syncSmplHuman(bool paused)
   const bool acquired = smplh_bridge_.skeletonPoseAcquired();
   const bool fresh = smplh_bridge_.skeletonPoseFresh();
   const auto sample = smplh_bridge_.skeletonVelocitySample();
-  const bool velocityValid = !paused && sample.period > 0;
+  if(live.enabled) humanKalman_.update(live, paused);
+  const bool filtered = live.enabled && humanKalman_.enabled() && humanKalman_.haveEstimate();
+  const bool velocityValid = !paused && (live.enabled && humanKalman_.enabled()
+      ? humanKalman_.velocityValid() : sample.period > 0);
   for(const auto & robot : ctl.robots())
   {
     if(robot.module().name != "SMPLH") { continue; }
@@ -1229,7 +1235,27 @@ void MjSimImpl::syncSmplHuman(bool paused)
         {
           output.q()[index].assign(q, q + 4);
         }
-        if(velocityValid)
+        if(filtered)
+        {
+          const auto & orientation = humanKalman_.rotation(i);
+          output.q()[index] = {orientation.w(), orientation.x(), orientation.y(), orientation.z()};
+          if(i == 0)
+          {
+            const auto & position = humanKalman_.position();
+            output.q()[index].insert(output.q()[index].end(), {position.x(), position.y(), position.z()});
+          }
+          if(velocityValid)
+          {
+            const auto angular = humanKalman_.angular(i);
+            std::copy(angular.data(), angular.data()+3, alpha.begin());
+            if(i == 0)
+            {
+              const auto linear = humanKalman_.linear();
+              std::copy(linear.data(), linear.data()+3, alpha.begin()+3);
+            }
+          }
+        }
+        else if(velocityValid)
         {
           const auto * current = sample.current + 3 + 4 * i;
           const auto * previous = sample.previous + 3 + 4 * i;
