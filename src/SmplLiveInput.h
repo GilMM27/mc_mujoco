@@ -30,6 +30,7 @@ public:
   bool enabled = false, valid = false, havePose = false;
   uint64_t session = 0, sequence = 0, receivedFrames = 0, rejectedFrames = 0;
   uint32_t revision = 0, poseRevision = 0;
+  uint64_t continuity = 0;
   double received = 0, poseReceived = 0, sourceTime = 0, previousPeriod = 0;
   std::vector<float> pose = std::vector<float>(99, 0);
   std::vector<float> vertices = std::vector<float>(6890*3, 0), previousVertices, previousPose;
@@ -57,6 +58,7 @@ public:
     }
     enabled = true;
   }
+  double timeout() const { return timeout_; }
   bool fresh() const
   {
     const double age = now() - received;
@@ -97,6 +99,7 @@ public:
     }
     const bool contiguous = havePose && valid && header.session == session && header.valid
         && header.sourceTime > sourceTime && header.received > received && header.received-received <= timeout_;
+    if(!contiguous) ++continuity;
     previousVertices = contiguous ? vertices : std::vector<float>{};
     previousPose = contiguous ? pose : std::vector<float>{};
     previousPeriod = contiguous ? header.sourceTime-sourceTime : 0;

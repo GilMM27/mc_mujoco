@@ -1,7 +1,6 @@
 #pragma once
 
 #include "SmplhBridge.h"
-#include "SmplLiveKalmanFilter.h"
 #include "mj_sim.h"
 
 #include "mj_filters.h"
@@ -235,7 +234,6 @@ struct MjRobot
 struct MjSimImpl
 {
   SmplhBridge smplh_bridge_;
-  SmplLiveKalmanFilter humanKalman_;
 
 private:
   /** Controller instance in this simulation, might be null if the controller is disabled */

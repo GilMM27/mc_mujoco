@@ -2,6 +2,7 @@
 #include <mujoco/mujoco.h>
 #include "SmplhContactForces.h"
 #include "SmplLiveInput.h"
+#include "SmplLiveEstimate.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -72,6 +73,13 @@ class SmplhBridge
   std::vector<std::pair<int, int>> contactBodies_; // target mocap id, skeleton body id
   std::vector<int> contactFreeJoints_;
   std::map<int, size_t> contactRegionByGeom_;
+  struct CapsuleAppearance
+  {
+    int geom, group;
+    float alpha;
+  };
+  std::vector<CapsuleAppearance> capsuleAppearance_;
+  bool filteredDisplay_ = false;
   std::map<std::string, int> contactGeomByRegion_;
   bool dynamicContacts_ = true;
   smplh_contact::Snapshot contactForces_;
@@ -775,6 +783,15 @@ public:
   }
   const std::vector<int> & skeletonJoints() const { return joints_; }
   uint32_t skeletonFrame() const { return frame_; }
+  void placeRoot(const mjModel * model, mjtNum * root) const
+  {
+    const auto * rotation = model->body_quat + 4 * surfaceBody_;
+    mjtNum position[3], orientation[4];
+    mju_rotVecQuat(position, root, rotation);
+    mju_add3(root, position, model->body_pos + 3 * surfaceBody_);
+    mju_mulQuat(orientation, rotation, root + 3);
+    mju_copy4(root + 3, orientation);
+  }
   const SmplLiveInput & liveInput() const { return live_; }
   struct VelocitySample
   {
@@ -810,7 +827,8 @@ public:
     live_.previousPeriod = 0;
   }
 
-  void update(mjModel * m, mjData * d, const std::shared_ptr<const std::vector<uint8_t>> & packet = {})
+  void update(mjModel * m, mjData * d, const std::shared_ptr<const std::vector<uint8_t>> & packet = {},
+              const EstimateSmplLivePose * estimatePose = nullptr)
   {
     initialize(m, d);
     holdStationaryRobot(m, d);
@@ -838,24 +856,51 @@ public:
       m->geom_rgba[4 * surfaceGeom_ + 2] = stale_ ? .15f : .85f;
       m->geom_rgba[4 * surfaceGeom_ + 3] = !havePose_ ? 0.f : (live_.enabled ? 1.f : stale_ ? .4f : 1.f);
     }
+    const bool filtered = live_.enabled && estimatePose && *estimatePose;
+    const auto estimate = filtered ? (*estimatePose)(live_, false) : SmplLiveEstimate{};
+    const bool displayChanged = filtered != filteredDisplay_;
+    if(displayChanged)
+    {
+      if(filtered)
+      {
+        for(const auto & entry : contactGeomByRegion_)
+        {
+          const int geom = entry.second;
+          capsuleAppearance_.push_back({geom, m->geom_group[geom], m->geom_rgba[4*geom+3]});
+          m->geom_group[geom] = m->geom_group[surfaceGeom_];
+        }
+      }
+      else
+      {
+        for(const auto & appearance : capsuleAppearance_)
+        {
+          m->geom_group[appearance.geom] = appearance.group;
+          m->geom_rgba[4*appearance.geom+3] = appearance.alpha;
+        }
+        capsuleAppearance_.clear();
+      }
+      filteredDisplay_ = filtered;
+    }
+    if(filtered)
+    {
+      m->geom_rgba[4*surfaceGeom_+3] = 0.f;
+      for(const auto & appearance : capsuleAppearance_)
+        m->geom_rgba[4*appearance.geom+3] = estimate.havePose ? 1.f : 0.f;
+    }
     const float * v = live_.enabled ? live_.vertices.data() : vertices_ + static_cast<size_t>(next) * vertexCount_ * 3;
     const float * pose = live_.enabled && havePose_ ? live_.pose.data() : qpos_ + static_cast<size_t>(live_.enabled ? 0 : next) * nq_;
     if(live_.enabled && !havePose_) v = vertices_;
     for(size_t j = 0, offset = 0; j < joints_.size(); ++j)
     {
       int id = joints_[j], nq = j ? 4 : 7, nv = j ? 3 : 6;
-      for(int k = 0; k < nq; ++k) d->qpos[m->jnt_qposadr[id] + k] = pose[offset + k];
+      auto * q = d->qpos + m->jnt_qposadr[id];
+      if(estimate.havePose) std::copy_n(estimate.pose.data() + offset, nq, q);
+      else std::copy_n(pose + offset, nq, q);
       if(j == 0)
       {
         // The visual mesh is placed by the fixed scene body. Apply the same
         // placement to the animated free root so debug geoms stay aligned.
-        auto * root = d->qpos + m->jnt_qposadr[id];
-        const auto * rotation = m->body_quat + 4 * surfaceBody_;
-        mjtNum position[3], orientation[4];
-        mju_rotVecQuat(position, root, rotation);
-        mju_add3(root, position, m->body_pos + 3 * surfaceBody_);
-        mju_mulQuat(orientation, rotation, root + 3);
-        mju_copy4(root + 3, orientation);
+        placeRoot(m, d->qpos + m->jnt_qposadr[id]);
       }
       mju_zero(d->qvel + m->jnt_dofadr[id], nv);
       offset += nq;
@@ -864,7 +909,7 @@ public:
     // Restore its cached pose even while a frame is held (including freeze
     // and the final frame), or its geoms fall below the fixed display mesh.
     mj_forward(m, d);
-    if(next != frame_)
+    if(!filtered && (next != frame_ || displayChanged))
     {
       int va = m->mesh_vertadr[mesh_], na = m->mesh_normaladr[mesh_];
       std::copy(v, v + 3 * vertexCount_, m->mesh_vert + 3 * va);
@@ -880,8 +925,9 @@ public:
       }
       for(uint32_t i=0;i<vertexCount_;++i) mju_normalize3(normals.data()+3*i);
       std::copy(normals.begin(), normals.end(), m->mesh_normal + 3 * na);
-      frame_=next; dirty_=true;
+      dirty_=true;
     }
+    frame_ = next;
     beforeStep(m, d);
     if(contactsEnabled_) mj_forward(m, d);
     restoreSurfacePose(d);

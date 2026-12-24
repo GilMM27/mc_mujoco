@@ -1,3 +1,4 @@
+#include "SmplLiveEstimate.h"
 #include "mj_sim_impl.h"
 #include "SmplHumanRobot.h"
 #include "mj_utils.h"
@@ -655,9 +656,6 @@ void MjSimImpl::setSimulationInitialState()
   }
   mj_forward(model, data);
   smplh_bridge_.configureContactSizes(controller->controller().config());
-  humanKalman_.configure(controller->controller().config());
-  if(std::getenv("SMPL_NLF_ROS_TOPIC"))
-    humanKalman_.addLogEntries(controller->controller().logger(), smplh_bridge_.liveInput());
   updateSmplBridge();
   syncSmplHuman();
 }
@@ -1195,7 +1193,9 @@ void MjSimImpl::updateSmplBridge()
   if(controller && std::getenv("SMPL_NLF_ROS_TOPIC"))
   {
     const auto & store = controller->controller().datastore();
-    smplh_bridge_.update(model, data, store.get<LatestPacket>(key)());
+    const auto * estimate = store.has(smplLiveEstimateKey)
+                               ? &store.get<EstimateSmplLivePose>(smplLiveEstimateKey) : nullptr;
+    smplh_bridge_.update(model, data, store.get<LatestPacket>(key)(), estimate);
   }
   else
   {
@@ -1212,10 +1212,12 @@ void MjSimImpl::syncSmplHuman(bool paused)
   const bool acquired = smplh_bridge_.skeletonPoseAcquired();
   const bool fresh = smplh_bridge_.skeletonPoseFresh();
   const auto sample = smplh_bridge_.skeletonVelocitySample();
-  if(live.enabled) humanKalman_.update(live, paused);
-  const bool filtered = live.enabled && humanKalman_.enabled() && humanKalman_.haveEstimate();
-  const bool velocityValid = !paused && (live.enabled && humanKalman_.enabled()
-      ? humanKalman_.velocityValid() : sample.period > 0);
+  auto & store = ctl.datastore();
+  const auto * estimatePose = live.enabled && store.has(smplLiveEstimateKey)
+                                 ? &store.get<EstimateSmplLivePose>(smplLiveEstimateKey) : nullptr;
+  const auto estimate = estimatePose && *estimatePose ? (*estimatePose)(live, paused) : SmplLiveEstimate{};
+  const bool filterEnabled = estimatePose && *estimatePose;
+  const bool velocityValid = !paused && (filterEnabled ? estimate.velocityValid : sample.period > 0);
   for(const auto & robot : ctl.robots())
   {
     if(robot.module().name != "SMPLH") { continue; }
@@ -1235,24 +1237,22 @@ void MjSimImpl::syncSmplHuman(bool paused)
         {
           output.q()[index].assign(q, q + 4);
         }
-        if(filtered)
+        if(estimate.havePose)
         {
-          const auto & orientation = humanKalman_.rotation(i);
-          output.q()[index] = {orientation.w(), orientation.x(), orientation.y(), orientation.z()};
+          const auto * orientation = estimate.pose.data() + 3 + 4*i;
           if(i == 0)
           {
-            const auto & position = humanKalman_.position();
-            output.q()[index].insert(output.q()[index].end(), {position.x(), position.y(), position.z()});
+            mjtNum root[] = {estimate.pose[0], estimate.pose[1], estimate.pose[2],
+                             orientation[0], orientation[1], orientation[2], orientation[3]};
+            smplh_bridge_.placeRoot(model, root);
+            output.q()[index] = {root[3], root[4], root[5], root[6], root[0], root[1], root[2]};
           }
+          else { output.q()[index].assign(orientation, orientation + 4); }
           if(velocityValid)
           {
-            const auto angular = humanKalman_.angular(i);
-            std::copy(angular.data(), angular.data()+3, alpha.begin());
-            if(i == 0)
-            {
-              const auto linear = humanKalman_.linear();
-              std::copy(linear.data(), linear.data()+3, alpha.begin()+3);
-            }
+            const auto & angular = estimate.angular[i];
+            std::copy(angular.begin(), angular.end(), alpha.begin());
+            if(i == 0) std::copy(estimate.linear.begin(), estimate.linear.end(), alpha.begin()+3);
           }
         }
         else if(velocityValid)
@@ -1281,16 +1281,23 @@ void MjSimImpl::syncSmplHuman(bool paused)
     apply(ctl.realRobots().robot(robot.name()));
     apply(ctl.outputRobots().robot(robot.name()));
     apply(ctl.outputRealRobots().robot(robot.name()));
+    const double age = live.poseReceived > 0 ? SmplLiveInput::now() - live.poseReceived : -1.;
+    // Match the hardware plugin's held-pose policy. The controller also checks
+    // its configured maximum sample age before using the geometry.
+    const bool usable = filterEnabled ? acquired && age >= 0. && age <= live.timeout() : fresh;
     mc_rtc::Configuration status;
     status.add("acquired", acquired);
-    status.add("fresh", fresh);
+    status.add("fresh", usable);
     status.add("held", acquired && !fresh);
     status.add("velocityValid", velocityValid);
+    if(filterEnabled)
+    {
+      status.add("requiresFresh", acquired);
+    }
     status.add("session", live.session);
     status.add("sequence", live.sequence);
-    status.add("age", live.poseReceived > 0 ? SmplLiveInput::now() - live.poseReceived : -1.);
+    status.add("age", age);
     const auto key = "SMPLHTracking::" + robot.name();
-    auto & store = ctl.datastore();
     if(!store.has(key)) { store.make<mc_rtc::Configuration>(key); }
     store.assign<mc_rtc::Configuration>(key, status);
   }
