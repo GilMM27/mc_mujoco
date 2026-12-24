@@ -388,8 +388,15 @@ public:
   void setRobotPosW(const std::string & robot, const sva::PTransformd & pt);
 
   void setSimulationInitialState();
-  void updateSmplBridge();
   void syncSmplHuman(bool paused = false);
+  void syncTrackedConvexes();
+  struct TrackedConvex
+  {
+    std::string name;
+    std::string body;
+    int mocap;
+  };
+  std::map<std::string, std::vector<TrackedConvex>> trackedConvexes_;
 
   void saveGUISettings();
 

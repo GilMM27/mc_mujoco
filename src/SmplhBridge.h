@@ -1,8 +1,6 @@
 #pragma once
 #include <mujoco/mujoco.h>
 #include "SmplhContactForces.h"
-#include "SmplLiveInput.h"
-#include "SmplLiveEstimate.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -37,9 +35,6 @@ class SmplhBridge
   uint32_t frameCount_ = 0, vertexCount_ = 0, faceCount_ = 0, frame_ = UINT32_MAX;
   double fps_ = 0;
   uint32_t nq_ = 211;
-  SmplLiveInput live_;
-  bool liveHoldForControl_ = false;
-  double liveStatusTime_ = -1;
   bool smpl_ = false, stale_ = false, havePose_ = false;
   std::vector<double> timestamps_;
   std::vector<uint8_t> validity_;
@@ -73,13 +68,6 @@ class SmplhBridge
   std::vector<std::pair<int, int>> contactBodies_; // target mocap id, skeleton body id
   std::vector<int> contactFreeJoints_;
   std::map<int, size_t> contactRegionByGeom_;
-  struct CapsuleAppearance
-  {
-    int geom, group;
-    float alpha;
-  };
-  std::vector<CapsuleAppearance> capsuleAppearance_;
-  bool filteredDisplay_ = false;
   std::map<std::string, int> contactGeomByRegion_;
   bool dynamicContacts_ = true;
   smplh_contact::Snapshot contactForces_;
@@ -245,21 +233,9 @@ class SmplhBridge
     nq_ = smpl_ ? 99 : 211;
     if((!smpl_ && std::memcmp(h->magic, "SMPLHC1\0", 8)) || h->nq != nq_ || !h->frames || !h->vertices || !h->faces
        || !(h->fps > 0) || !std::isfinite(h->fps)) throw std::runtime_error("Unsupported or invalid SMPL-H cache header");
-    live_.configure(cachePath, smpl_);
-    if(const char * policy = std::getenv("SMPL_LIVE_HOLD_FOR_CONTROL"))
-    {
-      if(std::string(policy) != "0" && std::string(policy) != "1")
-        throw std::runtime_error("SMPL_LIVE_HOLD_FOR_CONTROL must be 0 or 1");
-      liveHoldForControl_ = live_.enabled && std::string(policy) == "1";
-    }
     frameCount_ = h->frames; vertexCount_ = h->vertices; faceCount_ = h->faces; fps_ = h->fps;
     const char * cursor = static_cast<const char *>(mapping_) + sizeof(Header);
     const char * end = static_cast<const char *>(mapping_) + bytes_;
-    const auto liveVertexCount = live_.vertices.size() / 3;
-    if(live_.enabled && h->vertices != liveVertexCount)
-      throw std::runtime_error("Live SMPL requires a version-2 cache with exactly "
-                               + std::to_string(liveVertexCount) + " vertices; cache declares "
-                               + std::to_string(h->vertices));
     for(uint32_t r = 0; r < h->regions; ++r)
     {
       if(end - cursor < 68) throw std::runtime_error("Truncated SMPL-H region table");
@@ -792,7 +768,6 @@ public:
     mju_mulQuat(orientation, rotation, root + 3);
     mju_copy4(root + 3, orientation);
   }
-  const SmplLiveInput & liveInput() const { return live_; }
   struct VelocitySample
   {
     const float * previous = nullptr;
@@ -801,14 +776,6 @@ public:
   };
   VelocitySample skeletonVelocitySample() const
   {
-    if(live_.enabled)
-    {
-      if(live_.fresh() && live_.previousPose.size() == 99 && live_.previousPeriod > 0)
-      {
-        return {live_.previousPose.data(), live_.pose.data(), live_.previousPeriod};
-      }
-      return {};
-    }
     if(freezeFrame_ >= 0 || frame_ == 0 || frame_ >= frameCount_ || frame_ + 1 == frameCount_
        || (smpl_ && (!validity_[frame_] || !validity_[frame_ - 1])))
     {
@@ -817,18 +784,10 @@ public:
     const auto period = smpl_ ? timestamps_[frame_] - timestamps_[frame_ - 1] : 1. / fps_;
     return {qpos_ + static_cast<size_t>(frame_ - 1) * nq_, qpos_ + static_cast<size_t>(frame_) * nq_, period};
   }
-  bool skeletonPoseAcquired() const { return live_.enabled ? live_.havePose : !smpl_ || havePose_; }
-  bool skeletonPoseFresh() const { return live_.enabled ? live_.fresh() : !smpl_ || !stale_; }
+  bool skeletonPoseAcquired() const { return !smpl_ || havePose_; }
+  bool skeletonPoseFresh() const { return !smpl_ || !stale_; }
 
-  void resetTrackingVelocity()
-  {
-    live_.previousPose.clear();
-    live_.previousVertices.clear();
-    live_.previousPeriod = 0;
-  }
-
-  void update(mjModel * m, mjData * d, const std::shared_ptr<const std::vector<uint8_t>> & packet = {},
-              const EstimateSmplLivePose * estimatePose = nullptr)
+  void update(mjModel * m, mjData * d)
   {
     initialize(m, d);
     holdStationaryRobot(m, d);
@@ -840,62 +799,21 @@ public:
     if(smpl_)
     {
       next = freezeFrame_ >= 0 ? static_cast<uint32_t>(freezeFrame_) : recordedFrame(d->time);
-      if(live_.enabled)
-      {
-        live_.poll(packet); next = live_.poseRevision;
-        stale_ = !live_.fresh(); havePose_ = live_.havePose;
-      }
-      else
-      {
-        stale_ = !validity_[next];
-        havePose_ = std::any_of(validity_.begin(), validity_.begin() + next + 1, [](uint8_t v) { return v == 1; });
-      }
+      stale_ = !validity_[next];
+      havePose_ = std::any_of(validity_.begin(), validity_.begin() + next + 1, [](uint8_t v) { return v == 1; });
       // Keep the last known human opaque; amber indicates held tracking. Hide only before any valid pose.
       m->geom_rgba[4 * surfaceGeom_] = stale_ ? .95f : .65f;
       m->geom_rgba[4 * surfaceGeom_ + 1] = stale_ ? .55f : .75f;
       m->geom_rgba[4 * surfaceGeom_ + 2] = stale_ ? .15f : .85f;
-      m->geom_rgba[4 * surfaceGeom_ + 3] = !havePose_ ? 0.f : (live_.enabled ? 1.f : stale_ ? .4f : 1.f);
+      m->geom_rgba[4 * surfaceGeom_ + 3] = !havePose_ ? 0.f : (stale_ ? .4f : 1.f);
     }
-    const bool filtered = live_.enabled && estimatePose && *estimatePose;
-    const auto estimate = filtered ? (*estimatePose)(live_, false) : SmplLiveEstimate{};
-    const bool displayChanged = filtered != filteredDisplay_;
-    if(displayChanged)
-    {
-      if(filtered)
-      {
-        for(const auto & entry : contactGeomByRegion_)
-        {
-          const int geom = entry.second;
-          capsuleAppearance_.push_back({geom, m->geom_group[geom], m->geom_rgba[4*geom+3]});
-          m->geom_group[geom] = m->geom_group[surfaceGeom_];
-        }
-      }
-      else
-      {
-        for(const auto & appearance : capsuleAppearance_)
-        {
-          m->geom_group[appearance.geom] = appearance.group;
-          m->geom_rgba[4*appearance.geom+3] = appearance.alpha;
-        }
-        capsuleAppearance_.clear();
-      }
-      filteredDisplay_ = filtered;
-    }
-    if(filtered)
-    {
-      m->geom_rgba[4*surfaceGeom_+3] = 0.f;
-      for(const auto & appearance : capsuleAppearance_)
-        m->geom_rgba[4*appearance.geom+3] = estimate.havePose ? 1.f : 0.f;
-    }
-    const float * v = live_.enabled ? live_.vertices.data() : vertices_ + static_cast<size_t>(next) * vertexCount_ * 3;
-    const float * pose = live_.enabled && havePose_ ? live_.pose.data() : qpos_ + static_cast<size_t>(live_.enabled ? 0 : next) * nq_;
-    if(live_.enabled && !havePose_) v = vertices_;
+    const float * v = vertices_ + static_cast<size_t>(next) * vertexCount_ * 3;
+    const float * pose = qpos_ + static_cast<size_t>(next) * nq_;
     for(size_t j = 0, offset = 0; j < joints_.size(); ++j)
     {
       int id = joints_[j], nq = j ? 4 : 7, nv = j ? 3 : 6;
       auto * q = d->qpos + m->jnt_qposadr[id];
-      if(estimate.havePose) std::copy_n(estimate.pose.data() + offset, nq, q);
-      else std::copy_n(pose + offset, nq, q);
+      std::copy_n(pose + offset, nq, q);
       if(j == 0)
       {
         // The visual mesh is placed by the fixed scene body. Apply the same
@@ -909,7 +827,7 @@ public:
     // Restore its cached pose even while a frame is held (including freeze
     // and the final frame), or its geoms fall below the fixed display mesh.
     mj_forward(m, d);
-    if(!filtered && (next != frame_ || displayChanged))
+    if(next != frame_)
     {
       int va = m->mesh_vertadr[mesh_], na = m->mesh_normaladr[mesh_];
       std::copy(v, v + 3 * vertexCount_, m->mesh_vert + 3 * va);
@@ -931,34 +849,9 @@ public:
     beforeStep(m, d);
     if(contactsEnabled_) mj_forward(m, d);
     restoreSurfacePose(d);
-    if(live_.enabled && SmplLiveInput::now()-liveStatusTime_ >= .2)
-    {
-      liveStatusTime_ = SmplLiveInput::now();
-      if(const char * path = std::getenv("SMPL_LIVE_STATUS_PATH"))
-      {
-        const std::string temporary = std::string(path)+".tmp";
-        std::ofstream status(temporary);
-        status << "{\"received_frames\":" << live_.receivedFrames
-               << ",\"sequence\":" << live_.sequence << ",\"pose_revision\":" << frame_
-               << ",\"source_time_s\":" << live_.sourceTime
-               << ",\"source_age_s\":" << (live_.received > 0 ? SmplLiveInput::now()-live_.received : -1)
-               << ",\"stale\":" << (stale_ ? "true" : "false")
-               << ",\"human_pose_held\":" << (humanPoseHeld() ? "true" : "false")
-               << ",\"controller_hold_policy\":" << (liveHoldForControl_ ? "true" : "false")
-               << ",\"controller_using_held_pose\":" << (holdingHumanForControl() ? "true" : "false")
-               << ",\"rejected_frames\":" << live_.rejectedFrames
-               << ",\"root_position_m\":[" << live_.pose[0] << ',' << live_.pose[1] << ',' << live_.pose[2] << "]}\n";
-        status.close(); std::rename(temporary.c_str(),path);
-      }
-    }
   }
-  bool holdingHumanForControl() const
-  {
-    return live_.enabled && liveHoldForControl_ && live_.havePose && (!live_.fresh() || live_.previousPose.empty());
-  }
-  bool humanPoseHeld() const { return live_.enabled && live_.havePose && !live_.fresh(); }
   // A forward-kinematics update can restore the OBJ compiler's cached world
-  // transform for the fixed mesh geom. Its live vertices already include
+  // transform for the fixed mesh geom. Its cached vertices already include
   // the human translation, so restore the display body's transform.
   void restoreSurfacePose(mjData * d) const
   {

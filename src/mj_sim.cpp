@@ -1,4 +1,3 @@
-#include "SmplLiveEstimate.h"
 #include "mj_sim_impl.h"
 #include "SmplHumanRobot.h"
 #include "mj_utils.h"
@@ -172,6 +171,7 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
 
   /** Map between name and xml file path of objects specified in mujoco config **/
   std::map<std::string, std::string> mjObjects;
+  std::map<std::string, std::string> trackedConvexObjects;
   /** Map between name and xml file path of objects specified in mc-rtc config **/
   std::map<std::string, std::string> mcObjects;
   /** Map between name and pdgains file path of objects specified in mc-rtc config **/
@@ -195,6 +195,16 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
     object.name = static_cast<std::string>(co.first);
     object.init_pose = static_cast<sva::PTransformd>(co.second("init_pos", sva::PTransformd::Identity()));
     objects.push_back(object);
+
+    if(co.second.has("xmlModelPath"))
+    {
+      mjObjects[object.name] = static_cast<std::string>(co.second("xmlModelPath"));
+      if(co.second.has("trackedRobot"))
+      {
+        trackedConvexObjects.emplace(object.name, static_cast<std::string>(co.second("trackedRobot")));
+      }
+      continue;
+    }
 
     std::string module = co.second("module");
     // SMPLH_CACHE model: keep scene geometry and playback from the same cache.
@@ -329,6 +339,24 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
   if(!initialized)
   {
     mc_rtc::log::error_and_throw<std::runtime_error>("[mc_mujoco] Initialized failed.");
+  }
+
+  for(const auto & [object, robotName] : trackedConvexObjects)
+  {
+    const auto & robot = controller->robots().robot(robotName);
+    const auto prefix = object + "_";
+    auto & convexes = trackedConvexes_[robotName];
+    for(int id = 0; id < model->nbody; ++id)
+    {
+      const auto * name = mj_id2name(model, mjOBJ_BODY, id);
+      if(!name || model->body_mocapid[id] < 0 || std::string_view(name).substr(0, prefix.size()) != prefix)
+      {
+        continue;
+      }
+      const auto convex = std::string(name + prefix.size());
+      convexes.push_back({convex, robot.convex(convex).first, model->body_mocapid[id]});
+    }
+    if(convexes.empty()) { throw std::runtime_error("No mocap collision hulls for " + object); }
   }
 
   // read PD gains from file
@@ -656,7 +684,7 @@ void MjSimImpl::setSimulationInitialState()
   }
   mj_forward(model, data);
   smplh_bridge_.configureContactSizes(controller->controller().config());
-  updateSmplBridge();
+  smplh_bridge_.update(model, data);
   syncSmplHuman();
 }
 
@@ -830,7 +858,7 @@ void MjSimImpl::makeDatastoreCalls()
 
 void MjSimImpl::startSimulation()
 {
-  if(!config.with_controller && !std::getenv("SMPL_NLF_ROS_TOPIC"))
+  if(!config.with_controller)
   {
     setSimulationInitialState();
     controller.reset();
@@ -858,10 +886,6 @@ void MjSimImpl::startSimulation()
     init_pos_[r.name] = controller->controller().robot(r.name).posW();
   }
   controller->init(init_qs_, init_pos_);
-  if(std::getenv("SMPL_NLF_ROS_TOPIC") && !controller->controller().datastore().has("SMPLNLF::LatestPacket"))
-  {
-    throw std::runtime_error("SMPL_NLF_ROS_TOPIC requires the SMPLNLF global plugin");
-  }
   controller->running = true;
   setSimulationInitialState();
 }
@@ -1186,38 +1210,16 @@ void MjRobot::sendControl(const mjModel & model,
   }
 }
 
-void MjSimImpl::updateSmplBridge()
-{
-  using LatestPacket = std::function<std::shared_ptr<const std::vector<uint8_t>>()>;
-  constexpr auto key = "SMPLNLF::LatestPacket";
-  if(controller && std::getenv("SMPL_NLF_ROS_TOPIC"))
-  {
-    const auto & store = controller->controller().datastore();
-    const auto * estimate = store.has(smplLiveEstimateKey)
-                               ? &store.get<EstimateSmplLivePose>(smplLiveEstimateKey) : nullptr;
-    smplh_bridge_.update(model, data, store.get<LatestPacket>(key)(), estimate);
-  }
-  else
-  {
-    smplh_bridge_.update(model, data);
-  }
-}
-
 void MjSimImpl::syncSmplHuman(bool paused)
 {
   auto & ctl = controller->controller();
   const auto & joints = smplh_bridge_.skeletonJoints();
   if(joints.empty()) { return; }
-  const auto & live = smplh_bridge_.liveInput();
   const bool acquired = smplh_bridge_.skeletonPoseAcquired();
   const bool fresh = smplh_bridge_.skeletonPoseFresh();
   const auto sample = smplh_bridge_.skeletonVelocitySample();
   auto & store = ctl.datastore();
-  const auto * estimatePose = live.enabled && store.has(smplLiveEstimateKey)
-                                 ? &store.get<EstimateSmplLivePose>(smplLiveEstimateKey) : nullptr;
-  const auto estimate = estimatePose && *estimatePose ? (*estimatePose)(live, paused) : SmplLiveEstimate{};
-  const bool filterEnabled = estimatePose && *estimatePose;
-  const bool velocityValid = !paused && (filterEnabled ? estimate.velocityValid : sample.period > 0);
+  const bool velocityValid = !paused && sample.period > 0;
   for(const auto & robot : ctl.robots())
   {
     if(robot.module().name != "SMPLH") { continue; }
@@ -1237,25 +1239,7 @@ void MjSimImpl::syncSmplHuman(bool paused)
         {
           output.q()[index].assign(q, q + 4);
         }
-        if(estimate.havePose)
-        {
-          const auto * orientation = estimate.pose.data() + 3 + 4*i;
-          if(i == 0)
-          {
-            mjtNum root[] = {estimate.pose[0], estimate.pose[1], estimate.pose[2],
-                             orientation[0], orientation[1], orientation[2], orientation[3]};
-            smplh_bridge_.placeRoot(model, root);
-            output.q()[index] = {root[3], root[4], root[5], root[6], root[0], root[1], root[2]};
-          }
-          else { output.q()[index].assign(orientation, orientation + 4); }
-          if(velocityValid)
-          {
-            const auto & angular = estimate.angular[i];
-            std::copy(angular.begin(), angular.end(), alpha.begin());
-            if(i == 0) std::copy(estimate.linear.begin(), estimate.linear.end(), alpha.begin()+3);
-          }
-        }
-        else if(velocityValid)
+        if(velocityValid)
         {
           const auto * current = sample.current + 3 + 4 * i;
           const auto * previous = sample.previous + 3 + 4 * i;
@@ -1281,25 +1265,37 @@ void MjSimImpl::syncSmplHuman(bool paused)
     apply(ctl.realRobots().robot(robot.name()));
     apply(ctl.outputRobots().robot(robot.name()));
     apply(ctl.outputRealRobots().robot(robot.name()));
-    const double age = live.poseReceived > 0 ? SmplLiveInput::now() - live.poseReceived : -1.;
-    // Match the hardware plugin's held-pose policy. The controller also checks
-    // its configured maximum sample age before using the geometry.
-    const bool usable = filterEnabled ? acquired && age >= 0. && age <= live.timeout() : fresh;
     mc_rtc::Configuration status;
     status.add("acquired", acquired);
-    status.add("fresh", usable);
+    status.add("fresh", fresh);
     status.add("held", acquired && !fresh);
     status.add("velocityValid", velocityValid);
-    if(filterEnabled)
-    {
-      status.add("requiresFresh", acquired);
-    }
-    status.add("session", live.session);
-    status.add("sequence", live.sequence);
-    status.add("age", age);
+    status.add("age", acquired ? 0. : -1.);
     const auto key = "SMPLHTracking::" + robot.name();
     if(!store.has(key)) { store.make<mc_rtc::Configuration>(key); }
     store.assign<mc_rtc::Configuration>(key, status);
+  }
+}
+
+void MjSimImpl::syncTrackedConvexes()
+{
+  auto & ctl = controller->controller();
+  const auto & store = ctl.datastore();
+  std::lock_guard<std::mutex> lock(rendering_mutex_);
+  for(const auto & [robotName, convexes] : trackedConvexes_)
+  {
+    const auto status = "HumanTracking::" + robotName;
+    if(!store.has(status) || !store.get<mc_rtc::Configuration>(status)("acquired", false)) { continue; }
+    const auto & robot = ctl.robots().robot(robotName);
+    for(const auto & [name, body, mocap] : convexes)
+    {
+      const auto transform = robot.collisionTransform(name) * robot.bodyPosW(body);
+      const Eigen::Quaterniond orientation(transform.rotation().transpose());
+      std::copy_n(transform.translation().data(), 3, data->mocap_pos + 3 * mocap);
+      auto * q = data->mocap_quat + 4 * mocap;
+      q[0] = orientation.w();
+      std::copy_n(orientation.vec().data(), 3, q + 1);
+    }
   }
 }
 
@@ -1323,6 +1319,7 @@ bool MjSimImpl::controlStep()
     syncSmplHuman();
     const bool controllerRunning = controller->run();
     syncSmplHuman();
+    syncTrackedConvexes();
     if(smplh_store.has(smplh_contact::selectionDatastoreKey))
       smplh_bridge_.setContactSelection(
           smplh_store.get<smplh_contact::Selection>(smplh_contact::selectionDatastoreKey));
@@ -1397,7 +1394,7 @@ void MjSimImpl::simStep()
   }
   mj_forward(model, data);
   if(const auto * selected = contactRobot()) smplh_bridge_.captureFixture(model, data, selected->prefix);
-  updateSmplBridge();
+  smplh_bridge_.update(model, data);
   mju_zero(data->qfrc_applied, model->nv);
 
   wallclock = data->time;
@@ -1418,7 +1415,6 @@ void MjSimImpl::resetSimulation(const std::map<std::string, std::vector<double>>
     controller->running = true;
   }
   mj_resetData(model, data);
-  smplh_bridge_.resetTrackingVelocity();
   setSimulationInitialState();
   makeDatastoreCalls();
   for(auto & marker : markers)
@@ -1435,7 +1431,7 @@ bool MjSimImpl::stepSimulation()
     if(controller)
     {
       std::lock_guard<std::mutex> lock(rendering_mutex_);
-      updateSmplBridge();
+      smplh_bridge_.update(model, data);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     return false;
@@ -1464,6 +1460,7 @@ bool MjSimImpl::stepSimulation()
       syncSmplHuman(true);
       controller->run();
       syncSmplHuman(true);
+      syncTrackedConvexes();
       controller->running = true;
     }
     mj_sim_start_t = start_step;
@@ -1661,10 +1658,6 @@ bool MjSimImpl::render()
     int smplh_contacts = 0; double smplh_penetration = 0;
     smplh_bridge_.latestContactStats(smplh_contacts, smplh_penetration);
     ImGui::Text("SMPL-H contacts: %d | deepest %.1f mm", smplh_contacts, 1000.0 * smplh_penetration);
-    if(smplh_bridge_.holdingHumanForControl())
-      ImGui::Text("Human pose: HELD for control | modeled human velocity zero");
-    else if(smplh_bridge_.humanPoseHeld())
-      ImGui::Text("Human pose: HELD at last observation | controller input stale");
     if(config.with_controller && ImGui::Checkbox("Sync with real-time", &config.sync_real_time))
     {
       if(config.sync_real_time)
