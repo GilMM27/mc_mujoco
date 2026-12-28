@@ -357,6 +357,10 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
       convexes.push_back({convex, robot.convex(convex).first, model->body_mocapid[id]});
     }
     if(convexes.empty()) { throw std::runtime_error("No mocap collision hulls for " + object); }
+    if(!config.with_controller && !trackedViewerRobots_->hasRobot(robotName))
+    {
+      trackedViewerRobots_->robotCopy(robot, robotName);
+    }
   }
 
   // read PD gains from file
@@ -1277,6 +1281,20 @@ void MjSimImpl::syncSmplHuman(bool paused)
   }
 }
 
+void MjSimImpl::writeTrackedConvexes(const mc_rbdyn::Robot & robot,
+                                     const std::vector<TrackedConvex> & convexes)
+{
+  for(const auto & [name, body, mocap] : convexes)
+  {
+    const auto transform = robot.collisionTransform(name) * robot.bodyPosW(body);
+    const Eigen::Quaterniond orientation(transform.rotation().transpose());
+    std::copy_n(transform.translation().data(), 3, data->mocap_pos + 3 * mocap);
+    auto * q = data->mocap_quat + 4 * mocap;
+    q[0] = orientation.w();
+    std::copy_n(orientation.vec().data(), 3, q + 1);
+  }
+}
+
 void MjSimImpl::syncTrackedConvexes()
 {
   auto & ctl = controller->controller();
@@ -1286,16 +1304,7 @@ void MjSimImpl::syncTrackedConvexes()
   {
     const auto status = "HumanTracking::" + robotName;
     if(!store.has(status) || !store.get<mc_rtc::Configuration>(status)("acquired", false)) { continue; }
-    const auto & robot = ctl.robots().robot(robotName);
-    for(const auto & [name, body, mocap] : convexes)
-    {
-      const auto transform = robot.collisionTransform(name) * robot.bodyPosW(body);
-      const Eigen::Quaterniond orientation(transform.rotation().transpose());
-      std::copy_n(transform.translation().data(), 3, data->mocap_pos + 3 * mocap);
-      auto * q = data->mocap_quat + 4 * mocap;
-      q[0] = orientation.w();
-      std::copy_n(orientation.vec().data(), 3, q + 1);
-    }
+    writeTrackedConvexes(ctl.robots().robot(robotName), convexes);
   }
 }
 
@@ -1542,6 +1551,37 @@ void MjSimImpl::updateMeasuredRobots()
     if(robot.measured_pose_received == std::chrono::steady_clock::time_point{})
       mc_rtc::log::info("[mc_mujoco] Mirroring measured pose of {}", robot.name);
     robot.measured_pose_received = state.received;
+    updated = true;
+  }
+  // The external controller publishes the filtered human in MeasuredRobots.
+  // Reconstruct its hull transforms locally without running another estimator.
+  for(const auto & [name, convexes] : trackedConvexes_)
+  {
+    const auto stateIt = client->measuredRobots.find(name);
+    if(stateIt == client->measuredRobots.end()) { continue; }
+    const auto & state = stateIt->second;
+    auto & robot = trackedViewerRobots_->robot(name);
+    if(state.parameters != robot.module().parameters() || state.received == trackedViewerReceived_[name]
+       || !state.posW.translation().allFinite() || !state.posW.rotation().allFinite()
+       || state.q.size() != robot.q().size()) { continue; }
+    bool valid = true;
+    for(size_t j = 0; j < state.q.size(); ++j)
+    {
+      if(state.q[j].size() != robot.q()[j].size()
+         || !std::all_of(state.q[j].begin(), state.q[j].end(), [](double q) { return std::isfinite(q); }))
+      {
+        valid = false;
+        break;
+      }
+    }
+    if(!valid) { continue; }
+    robot.q() = state.q;
+    robot.posW(state.posW);
+    robot.forwardKinematics();
+    writeTrackedConvexes(robot, convexes);
+    if(trackedViewerReceived_[name] == std::chrono::steady_clock::time_point{})
+      mc_rtc::log::info("[mc_mujoco] Mirroring filtered pose of {}", name);
+    trackedViewerReceived_[name] = state.received;
     updated = true;
   }
   if(updated)

@@ -396,7 +396,10 @@ public:
     std::string body;
     int mocap;
   };
+  void writeTrackedConvexes(const mc_rbdyn::Robot & robot, const std::vector<TrackedConvex> & convexes);
   std::map<std::string, std::vector<TrackedConvex>> trackedConvexes_;
+  mc_rbdyn::RobotsPtr trackedViewerRobots_ = mc_rbdyn::Robots::make();
+  std::map<std::string, std::chrono::steady_clock::time_point> trackedViewerReceived_;
 
   void saveGUISettings();
 
