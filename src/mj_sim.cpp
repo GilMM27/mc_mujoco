@@ -1,3 +1,4 @@
+#include "SmplLiveEstimate.h"
 #include "mj_sim_impl.h"
 #include "SmplHumanRobot.h"
 #include "mj_utils.h"
@@ -126,8 +127,11 @@ bool MjRobot::loadGain(const std::string & path_to_pd, const std::vector<std::st
 static std::unique_ptr<mc_control::MCGlobalController> makeController(const MjConfiguration & config)
 {
   static const bool registered = [] {
-    mc_rbdyn::RobotLoader::register_object("SMPLH",
-        std::function<mc_rbdyn::RobotModule *()>([] { return mc_mujoco::makeSmplHumanRobot("SMPLH"); }));
+    if(!mc_rbdyn::RobotLoader::has_robot("SMPLH"))
+    {
+      mc_rbdyn::RobotLoader::register_object("SMPLH",
+          std::function<mc_rbdyn::RobotModule *()>([] { return mc_mujoco::makeSmplHumanRobot("SMPLH"); }));
+    }
     return true;
   }();
   (void)registered;
@@ -141,11 +145,23 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
   { return fs::path(mc_mujoco::USER_FOLDER) / (robot_name + ".yaml"); };
   auto get_robot_cfg_path_global = [&](const std::string & robot_name)
   { return fs::path(mc_mujoco::SHARE_FOLDER) / (robot_name + ".yaml"); };
-  auto get_robot_cfg_path = [&](const std::string & robot_name) -> std::string
+  auto get_robot_cfg_path = [&](const std::string & robot_name, bool scoped = false) -> std::string
   {
-    if(config.mujoco_config.empty() && fs::exists(get_robot_cfg_path_local(robot_name)))
+    const auto scoped_name = controller->robot().module().name + "/" + robot_name;
+    if(config.mujoco_config.empty())
     {
-      return get_robot_cfg_path_local(robot_name).string();
+      if(scoped && fs::exists(get_robot_cfg_path_local(scoped_name)))
+      {
+        return get_robot_cfg_path_local(scoped_name).string();
+      }
+      if(fs::exists(get_robot_cfg_path_local(robot_name)))
+      {
+        return get_robot_cfg_path_local(robot_name).string();
+      }
+    }
+    if(scoped && fs::exists(get_robot_cfg_path_global(scoped_name)))
+    {
+      return get_robot_cfg_path_global(scoped_name).string();
     }
     if(fs::exists(get_robot_cfg_path_global(robot_name)))
     {
@@ -229,7 +245,7 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
       }
       continue;
     }
-    const auto & robot_cfg_path = get_robot_cfg_path(r.module().name);
+    const auto & robot_cfg_path = get_robot_cfg_path(r.module().name, r.name() != controller->robot().name());
     if(!robot_cfg_path.empty())
     {
       auto robot_cfg = mc_rtc::Configuration(robot_cfg_path);
@@ -371,6 +387,7 @@ void MjObject::initialize(mjModel * model)
 
 void MjRobot::initialize(mjModel * model, const mc_rbdyn::Robot & robot)
 {
+  module_parameters = robot.module().parameters();
   mj_jnt_ids.resize(0);
   for(const auto & j : mj_jnt_names)
   {
@@ -813,12 +830,8 @@ void MjSimImpl::makeDatastoreCalls()
 
 void MjSimImpl::startSimulation()
 {
-  if(!config.with_controller)
+  if(!config.with_controller && !std::getenv("SMPL_NLF_ROS_TOPIC"))
   {
-    if(std::getenv("SMPL_NLF_ROS_TOPIC"))
-    {
-      throw std::runtime_error("Live SMPL requires the mc_rtc SMPLNLF plugin");
-    }
     setSimulationInitialState();
     controller.reset();
     return;
@@ -1180,7 +1193,9 @@ void MjSimImpl::updateSmplBridge()
   if(controller && std::getenv("SMPL_NLF_ROS_TOPIC"))
   {
     const auto & store = controller->controller().datastore();
-    smplh_bridge_.update(model, data, store.get<LatestPacket>(key)());
+    const auto * estimate = store.has(smplLiveEstimateKey)
+                               ? &store.get<EstimateSmplLivePose>(smplLiveEstimateKey) : nullptr;
+    smplh_bridge_.update(model, data, store.get<LatestPacket>(key)(), estimate);
   }
   else
   {
@@ -1197,7 +1212,12 @@ void MjSimImpl::syncSmplHuman(bool paused)
   const bool acquired = smplh_bridge_.skeletonPoseAcquired();
   const bool fresh = smplh_bridge_.skeletonPoseFresh();
   const auto sample = smplh_bridge_.skeletonVelocitySample();
-  const bool velocityValid = !paused && sample.period > 0;
+  auto & store = ctl.datastore();
+  const auto * estimatePose = live.enabled && store.has(smplLiveEstimateKey)
+                                 ? &store.get<EstimateSmplLivePose>(smplLiveEstimateKey) : nullptr;
+  const auto estimate = estimatePose && *estimatePose ? (*estimatePose)(live, paused) : SmplLiveEstimate{};
+  const bool filterEnabled = estimatePose && *estimatePose;
+  const bool velocityValid = !paused && (filterEnabled ? estimate.velocityValid : sample.period > 0);
   for(const auto & robot : ctl.robots())
   {
     if(robot.module().name != "SMPLH") { continue; }
@@ -1217,7 +1237,25 @@ void MjSimImpl::syncSmplHuman(bool paused)
         {
           output.q()[index].assign(q, q + 4);
         }
-        if(velocityValid)
+        if(estimate.havePose)
+        {
+          const auto * orientation = estimate.pose.data() + 3 + 4*i;
+          if(i == 0)
+          {
+            mjtNum root[] = {estimate.pose[0], estimate.pose[1], estimate.pose[2],
+                             orientation[0], orientation[1], orientation[2], orientation[3]};
+            smplh_bridge_.placeRoot(model, root);
+            output.q()[index] = {root[3], root[4], root[5], root[6], root[0], root[1], root[2]};
+          }
+          else { output.q()[index].assign(orientation, orientation + 4); }
+          if(velocityValid)
+          {
+            const auto & angular = estimate.angular[i];
+            std::copy(angular.begin(), angular.end(), alpha.begin());
+            if(i == 0) std::copy(estimate.linear.begin(), estimate.linear.end(), alpha.begin()+3);
+          }
+        }
+        else if(velocityValid)
         {
           const auto * current = sample.current + 3 + 4 * i;
           const auto * previous = sample.previous + 3 + 4 * i;
@@ -1243,16 +1281,23 @@ void MjSimImpl::syncSmplHuman(bool paused)
     apply(ctl.realRobots().robot(robot.name()));
     apply(ctl.outputRobots().robot(robot.name()));
     apply(ctl.outputRealRobots().robot(robot.name()));
+    const double age = live.poseReceived > 0 ? SmplLiveInput::now() - live.poseReceived : -1.;
+    // Match the hardware plugin's held-pose policy. The controller also checks
+    // its configured maximum sample age before using the geometry.
+    const bool usable = filterEnabled ? acquired && age >= 0. && age <= live.timeout() : fresh;
     mc_rtc::Configuration status;
     status.add("acquired", acquired);
-    status.add("fresh", fresh);
+    status.add("fresh", usable);
     status.add("held", acquired && !fresh);
     status.add("velocityValid", velocityValid);
+    if(filterEnabled)
+    {
+      status.add("requiresFresh", acquired);
+    }
     status.add("session", live.session);
     status.add("sequence", live.sequence);
-    status.add("age", live.poseReceived > 0 ? SmplLiveInput::now() - live.poseReceived : -1.);
+    status.add("age", age);
     const auto key = "SMPLHTracking::" + robot.name();
-    auto & store = ctl.datastore();
     if(!store.has(key)) { store.make<mc_rtc::Configuration>(key); }
     store.assign<mc_rtc::Configuration>(key, status);
   }
@@ -1351,6 +1396,7 @@ void MjSimImpl::simStep()
     smplh_bridge_.captureSelectedPointComparison(model, data, robotDofs, selected->prefix);
   }
   mj_forward(model, data);
+  if(const auto * selected = contactRobot()) smplh_bridge_.captureFixture(model, data, selected->prefix);
   updateSmplBridge();
   mju_zero(data->qfrc_applied, model->nv);
 
@@ -1383,6 +1429,17 @@ void MjSimImpl::resetSimulation(const std::map<std::string, std::vector<double>>
 
 bool MjSimImpl::stepSimulation()
 {
+  // A viewer connected to an external controller only renders received state.
+  if(!config.with_controller)
+  {
+    if(controller)
+    {
+      std::lock_guard<std::mutex> lock(rendering_mutex_);
+      updateSmplBridge();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return false;
+  }
   if(reset_simulation_)
   {
     resetSimulation(init_qs_, init_pos_);
@@ -1451,6 +1508,52 @@ bool MjSimImpl::stepSimulation()
   return done;
 }
 
+void MjSimImpl::updateMeasuredRobots()
+{
+  if(config.with_controller || !client) { return; }
+  bool updated = false;
+  for(auto & robot : robots)
+  {
+    const auto stateIt = client->measuredRobots.find(robot.name);
+    if(stateIt == client->measuredRobots.end()) { continue; }
+    const auto & state = stateIt->second;
+    if(state.parameters != robot.module_parameters || state.received == robot.measured_pose_received) { continue; }
+    if(!state.posW.translation().allFinite() || !state.posW.rotation().allFinite()) { continue; }
+    bool valid = true;
+    for(size_t i = 0; i < robot.mj_jnt_ids.size(); ++i)
+    {
+      const int joint = robot.mj_to_mbc[i];
+      if(joint < 0) { continue; }
+      const int mjJoint = robot.mj_jnt_ids[i];
+      if(mjJoint < 0 || static_cast<size_t>(joint) >= state.q.size() || state.q[joint].size() != 1
+         || !std::isfinite(state.q[joint][0])
+         || (model->jnt_type[mjJoint] != mjJNT_HINGE && model->jnt_type[mjJoint] != mjJNT_SLIDE))
+      {
+        valid = false;
+        break;
+      }
+    }
+    if(!valid) { continue; }
+    setPosW(robot, state.posW);
+    for(size_t i = 0; i < robot.mj_jnt_ids.size(); ++i)
+    {
+      const int joint = robot.mj_to_mbc[i];
+      if(joint < 0) { continue; }
+      data->qpos[model->jnt_qposadr[robot.mj_jnt_ids[i]]] = state.q[joint][0];
+      data->qvel[model->jnt_dofadr[robot.mj_jnt_ids[i]]] = 0.;
+    }
+    if(robot.measured_pose_received == std::chrono::steady_clock::time_point{})
+      mc_rtc::log::info("[mc_mujoco] Mirroring measured pose of {}", robot.name);
+    robot.measured_pose_received = state.received;
+    updated = true;
+  }
+  if(updated)
+  {
+    mj_forward(model, data);
+    smplh_bridge_.restoreSurfacePose(data);
+  }
+}
+
 void MjSimImpl::updateScene()
 {
   if(!config.with_visualization)
@@ -1460,6 +1563,7 @@ void MjSimImpl::updateScene()
 
   // update scene and render
   std::lock_guard<std::mutex> lock(rendering_mutex_);
+  updateMeasuredRobots();
 #ifdef USE_UI_ADAPTER
   smplh_bridge_.upload(model, &platform_ui_adapter->mjr_context());
 #else
@@ -1536,6 +1640,24 @@ bool MjSimImpl::render()
     ImGui::Text("Average sim time: %.2fμs", mj_sim_dt_average);
     ImGui::Text("Simulation/Real time: %.2f", mj_sim_dt_average > 0 ? (1e6 * model->opt.timestep) / mj_sim_dt_average : 0.0);
     ImGui::Text("Wallclock time: %.2fs", wallclock);
+    if(!config.with_controller && client)
+    {
+      for(const auto & robot : robots)
+      {
+        const auto state = client->measuredRobots.find(robot.name);
+        if(state == client->measuredRobots.end())
+          ImGui::Text("%s: waiting for measured pose", robot.name.c_str());
+        else if(state->second.parameters != robot.module_parameters)
+          ImGui::Text("%s: measured model mismatch", robot.name.c_str());
+        else if(robot.measured_pose_received == std::chrono::steady_clock::time_point{})
+          ImGui::Text("%s: no valid measured pose", robot.name.c_str());
+        else
+        {
+          const double age = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - robot.measured_pose_received).count();
+          ImGui::Text("%s: %s pose (%.0f ms old)", robot.name.c_str(), age > 250. ? "stale" : "measured", age);
+        }
+      }
+    }
     int smplh_contacts = 0; double smplh_penetration = 0;
     smplh_bridge_.latestContactStats(smplh_contacts, smplh_penetration);
     ImGui::Text("SMPL-H contacts: %d | deepest %.1f mm", smplh_contacts, 1000.0 * smplh_penetration);
@@ -1543,15 +1665,15 @@ bool MjSimImpl::render()
       ImGui::Text("Human pose: HELD for control | modeled human velocity zero");
     else if(smplh_bridge_.humanPoseHeld())
       ImGui::Text("Human pose: HELD at last observation | controller input stale");
-    if(ImGui::Checkbox("Sync with real-time", &config.sync_real_time))
+    if(config.with_controller && ImGui::Checkbox("Sync with real-time", &config.sync_real_time))
     {
       if(config.sync_real_time)
       {
         mj_sync_delay = duration_us(0);
       }
     }
-    ImGui::Checkbox("Step-by-step", &config.step_by_step);
-    if(config.step_by_step)
+    if(config.with_controller) { ImGui::Checkbox("Step-by-step", &config.step_by_step); }
+    if(config.with_controller && config.step_by_step)
     {
       auto doNStepsButton = [&](size_t n, bool final_)
       {
@@ -1604,7 +1726,7 @@ bool MjSimImpl::render()
     {
       group_to_checkbox(i, i == mjNGROUP - 1);
     }
-    if(ImGui::Button("Reset simulation", ImVec2(-FLT_MIN, 0.0f)))
+    if(config.with_controller && ImGui::Button("Reset simulation", ImVec2(-FLT_MIN, 0.0f)))
     {
       reset_simulation_ = true;
     }

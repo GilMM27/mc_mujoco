@@ -136,6 +136,17 @@ void MujocoClient::updateScene(mjvScene & scene)
   }
 }
 
+void MujocoClient::robot(const ElementId & id,
+                         const std::vector<std::string> & parameters,
+                         const std::vector<std::vector<double>> & q,
+                         const sva::PTransformd & posW)
+{
+  if(id.category.size() == 1 && id.category.front() == "MeasuredRobots")
+  {
+    measuredRobots.insert_or_assign(id.name, MeasuredRobot{parameters, q, posW, std::chrono::steady_clock::now()});
+  }
+}
+
 void MujocoClient::point3d(const ElementId & id,
                            const ElementId & requestId,
                            bool ro,

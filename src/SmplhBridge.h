@@ -2,6 +2,7 @@
 #include <mujoco/mujoco.h>
 #include "SmplhContactForces.h"
 #include "SmplLiveInput.h"
+#include "SmplLiveEstimate.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -72,6 +73,13 @@ class SmplhBridge
   std::vector<std::pair<int, int>> contactBodies_; // target mocap id, skeleton body id
   std::vector<int> contactFreeJoints_;
   std::map<int, size_t> contactRegionByGeom_;
+  struct CapsuleAppearance
+  {
+    int geom, group;
+    float alpha;
+  };
+  std::vector<CapsuleAppearance> capsuleAppearance_;
+  bool filteredDisplay_ = false;
   std::map<std::string, int> contactGeomByRegion_;
   bool dynamicContacts_ = true;
   smplh_contact::Snapshot contactForces_;
@@ -546,24 +554,106 @@ public:
     havePreviousMocap_ = true;
   }
 
+  int fixtureGeom_ = -1;
+  void captureFixture(const mjModel * m, mjData * d, std::string prefix)
+  {
+    if(!std::getenv("CBSF_FIXTURE")) return;
+    if(!prefix.empty() && prefix.back() != '_') prefix += '_';
+    auto & f = contactForces_.fixture;
+    int g = fixtureGeom_;
+    if(g < 0) return;
+    f.enabled = true;
+    f.region = contactRegionByGeom_.at(g);
+    int j = m->body_jntadr[m->geom_bodyid[g]];
+    if(j < 0 || m->jnt_type[j] != mjJNT_SLIDE) throw std::runtime_error("Invalid CBSF slide");
+    f.displacement = d->qpos[m->jnt_qposadr[j]];
+    f.velocity = d->qvel[m->jnt_dofadr[j]];
+    f.spring = m->jnt_stiffness[j] * f.displacement;
+    f.damping = m->dof_damping[m->jnt_dofadr[j]] * f.velocity;
+    f.travel = m->jnt_range[2 * j + 1];
+    for(int k = 0; k < 3; ++k)
+    {
+      f.axis[k] = d->xaxis[3 * j + k];
+      f.face[k] = d->geom_xpos[3 * g + k] - f.axis[k] * (m->geom_size[3 * g + 1] + f.displacement);
+    }
+    const std::array<std::string, 7> bodies = {"shoulder_link", "half_arm_1_link",        "half_arm_2_link",
+                                               "forearm_link",  "spherical_wrist_1_link", "spherical_wrist_2_link",
+                                               "bracelet_link"};
+    for(size_t i = 0; i < bodies.size(); ++i)
+    {
+      auto & w = f.witnesses[i];
+      w.body = bodies[i];
+      int b = mj_name2id(m, mjOBJ_BODY, (prefix + w.body).c_str());
+      if(b < 0) continue;
+      double best = 10;
+      for(int a = m->body_geomadr[b]; a < m->body_geomadr[b] + m->body_geomnum[b]; ++a)
+      {
+        if(!m->geom_contype[a] && !m->geom_conaffinity[a]) continue;
+        double line[6] = {};
+        double dist = mj_geomDistance(m, d, a, g, best, line);
+        if(dist >= best) continue;
+        best = dist;
+        w.distance = std::max(0., dist);
+        double delta[3];
+        for(int k = 0; k < 3; ++k)
+        {
+          w.robot[k] = line[k];
+          w.plate[k] = line[k + 3];
+          delta[k] = line[k] - d->xpos[3 * b + k];
+          w.normal[k] = dist > 1e-7 ? (line[k + 3] - line[k]) / dist : f.axis[k];
+        }
+        double twist[6];
+        mj_objectVelocity(m, d, mjOBJ_BODY, b, twist, 0);
+        double arm[3], tangent[3];
+        mju_sub3(arm, w.robot.data(), d->xipos + 3 * b);
+        mju_cross(tangent, twist, arm);
+        mju_add3(w.velocity.data(), twist + 3, tangent);
+        mju_mulMatTVec3(w.local.data(), d->xmat + 9 * b, delta);
+      }
+    }
+  }
+
   void captureContactStats(const mjModel * m, const mjData * d)
   {
+    if(std::getenv("CBSF_FIXTURE") && fixtureGeom_ < 0)
+    {
+      for(size_t i = 0; i < smplh_contact::regions.size(); ++i)
+      {
+        fixtureGeom_ = mj_name2id(m, mjOBJ_GEOM, ("cbsf_" + std::string(smplh_contact::regions[i])).c_str());
+        if(fixtureGeom_ >= 0)
+        {
+          contactRegionByGeom_[fixtureGeom_] = i;
+          break;
+        }
+      }
+    }
     contactStats(m, d, lastContactCount_, lastContactDepth_);
     if(d->time < contactForces_.time) contactPeaks_.fill(0);
     contactForces_ = {};
-    contactForces_.valid = mapping_ != MAP_FAILED && contactsEnabled_;
+    contactForces_.valid = fixtureGeom_ >= 0 || (mapping_ != MAP_FAILED && contactsEnabled_);
     contactForces_.time = d->time;
     for(int i = 0; i < d->ncon; ++i)
     {
       const auto & c = d->contact[i];
       int humanSide = contactRegionByGeom_.count(c.geom[0]) ? 0 : contactRegionByGeom_.count(c.geom[1]) ? 1 : -1;
       if(humanSide < 0 || c.efc_address < 0) continue;
+      if(fixtureGeom_ >= 0)
+      {
+        auto & f = contactForces_.fixture;
+        ++f.contacts;
+        const char * name = mj_id2name(m, mjOBJ_BODY, m->geom_bodyid[c.geom[1 - humanSide]]);
+        std::string body = name ? name : "";
+        const auto & selected = contactSelection_.robotBody;
+        if(!contactSelection_.valid || body.size() < selected.size()
+           || body.compare(body.size() - selected.size(), selected.size(), selected) != 0)
+          f.unexpected = true;
+      }
       const size_t region = contactRegionByGeom_.at(c.geom[humanSide]);
       mjtNum wrench[6] = {};
       mj_contactForce(m, d, i, wrench);
       const double normal = std::max(0.0, static_cast<double>(wrench[0]));
       contactForces_.positiveNormalSumN[region] += normal;
-      const char * robot = mj_id2name(m, mjOBJ_GEOM, c.geom[1-humanSide]);
+      const char * robot = mj_id2name(m, mjOBJ_GEOM, c.geom[1 - humanSide]);
       if(contactCsv_) contactCsv_ << d->time << ',' << i << ',' << smplh_contact::regions[region]
                                   << ',' << (robot ? robot : "") << ',' << normal << ','
                                   << std::max(0.0, -static_cast<double>(c.dist)) << '\n';
@@ -693,6 +783,15 @@ public:
   }
   const std::vector<int> & skeletonJoints() const { return joints_; }
   uint32_t skeletonFrame() const { return frame_; }
+  void placeRoot(const mjModel * model, mjtNum * root) const
+  {
+    const auto * rotation = model->body_quat + 4 * surfaceBody_;
+    mjtNum position[3], orientation[4];
+    mju_rotVecQuat(position, root, rotation);
+    mju_add3(root, position, model->body_pos + 3 * surfaceBody_);
+    mju_mulQuat(orientation, rotation, root + 3);
+    mju_copy4(root + 3, orientation);
+  }
   const SmplLiveInput & liveInput() const { return live_; }
   struct VelocitySample
   {
@@ -728,7 +827,8 @@ public:
     live_.previousPeriod = 0;
   }
 
-  void update(mjModel * m, mjData * d, const std::shared_ptr<const std::vector<uint8_t>> & packet = {})
+  void update(mjModel * m, mjData * d, const std::shared_ptr<const std::vector<uint8_t>> & packet = {},
+              const EstimateSmplLivePose * estimatePose = nullptr)
   {
     initialize(m, d);
     holdStationaryRobot(m, d);
@@ -756,24 +856,51 @@ public:
       m->geom_rgba[4 * surfaceGeom_ + 2] = stale_ ? .15f : .85f;
       m->geom_rgba[4 * surfaceGeom_ + 3] = !havePose_ ? 0.f : (live_.enabled ? 1.f : stale_ ? .4f : 1.f);
     }
+    const bool filtered = live_.enabled && estimatePose && *estimatePose;
+    const auto estimate = filtered ? (*estimatePose)(live_, false) : SmplLiveEstimate{};
+    const bool displayChanged = filtered != filteredDisplay_;
+    if(displayChanged)
+    {
+      if(filtered)
+      {
+        for(const auto & entry : contactGeomByRegion_)
+        {
+          const int geom = entry.second;
+          capsuleAppearance_.push_back({geom, m->geom_group[geom], m->geom_rgba[4*geom+3]});
+          m->geom_group[geom] = m->geom_group[surfaceGeom_];
+        }
+      }
+      else
+      {
+        for(const auto & appearance : capsuleAppearance_)
+        {
+          m->geom_group[appearance.geom] = appearance.group;
+          m->geom_rgba[4*appearance.geom+3] = appearance.alpha;
+        }
+        capsuleAppearance_.clear();
+      }
+      filteredDisplay_ = filtered;
+    }
+    if(filtered)
+    {
+      m->geom_rgba[4*surfaceGeom_+3] = 0.f;
+      for(const auto & appearance : capsuleAppearance_)
+        m->geom_rgba[4*appearance.geom+3] = estimate.havePose ? 1.f : 0.f;
+    }
     const float * v = live_.enabled ? live_.vertices.data() : vertices_ + static_cast<size_t>(next) * vertexCount_ * 3;
     const float * pose = live_.enabled && havePose_ ? live_.pose.data() : qpos_ + static_cast<size_t>(live_.enabled ? 0 : next) * nq_;
     if(live_.enabled && !havePose_) v = vertices_;
     for(size_t j = 0, offset = 0; j < joints_.size(); ++j)
     {
       int id = joints_[j], nq = j ? 4 : 7, nv = j ? 3 : 6;
-      for(int k = 0; k < nq; ++k) d->qpos[m->jnt_qposadr[id] + k] = pose[offset + k];
+      auto * q = d->qpos + m->jnt_qposadr[id];
+      if(estimate.havePose) std::copy_n(estimate.pose.data() + offset, nq, q);
+      else std::copy_n(pose + offset, nq, q);
       if(j == 0)
       {
         // The visual mesh is placed by the fixed scene body. Apply the same
         // placement to the animated free root so debug geoms stay aligned.
-        auto * root = d->qpos + m->jnt_qposadr[id];
-        const auto * rotation = m->body_quat + 4 * surfaceBody_;
-        mjtNum position[3], orientation[4];
-        mju_rotVecQuat(position, root, rotation);
-        mju_add3(root, position, m->body_pos + 3 * surfaceBody_);
-        mju_mulQuat(orientation, rotation, root + 3);
-        mju_copy4(root + 3, orientation);
+        placeRoot(m, d->qpos + m->jnt_qposadr[id]);
       }
       mju_zero(d->qvel + m->jnt_dofadr[id], nv);
       offset += nq;
@@ -782,7 +909,7 @@ public:
     // Restore its cached pose even while a frame is held (including freeze
     // and the final frame), or its geoms fall below the fixed display mesh.
     mj_forward(m, d);
-    if(next != frame_)
+    if(!filtered && (next != frame_ || displayChanged))
     {
       int va = m->mesh_vertadr[mesh_], na = m->mesh_normaladr[mesh_];
       std::copy(v, v + 3 * vertexCount_, m->mesh_vert + 3 * va);
@@ -798,15 +925,12 @@ public:
       }
       for(uint32_t i=0;i<vertexCount_;++i) mju_normalize3(normals.data()+3*i);
       std::copy(normals.begin(), normals.end(), m->mesh_normal + 3 * na);
-      frame_=next; dirty_=true;
+      dirty_=true;
     }
+    frame_ = next;
     beforeStep(m, d);
     if(contactsEnabled_) mj_forward(m, d);
-    // MuJoCo precomputes the pose of this fixed geom when loading the OBJ.
-    // Clearing geom_pos above does not clear that compiled world pose, so the
-    // displayed mesh otherwise retains the OBJ center offset above the proxies.
-    mju_copy3(d->geom_xpos + 3 * surfaceGeom_, d->xpos + 3 * surfaceBody_);
-    mju_copy(d->geom_xmat + 9 * surfaceGeom_, d->xmat + 9 * surfaceBody_, 9);
+    restoreSurfacePose(d);
     if(live_.enabled && SmplLiveInput::now()-liveStatusTime_ >= .2)
     {
       liveStatusTime_ = SmplLiveInput::now();
@@ -833,6 +957,16 @@ public:
     return live_.enabled && liveHoldForControl_ && live_.havePose && (!live_.fresh() || live_.previousPose.empty());
   }
   bool humanPoseHeld() const { return live_.enabled && live_.havePose && !live_.fresh(); }
+  // A forward-kinematics update can restore the OBJ compiler's cached world
+  // transform for the fixed mesh geom. Its live vertices already include
+  // the human translation, so restore the display body's transform.
+  void restoreSurfacePose(mjData * d) const
+  {
+    if(surfaceGeom_ < 0 || surfaceBody_ < 0) { return; }
+    mju_copy3(d->geom_xpos + 3 * surfaceGeom_, d->xpos + 3 * surfaceBody_);
+    mju_copy(d->geom_xmat + 9 * surfaceGeom_, d->xmat + 9 * surfaceBody_, 9);
+  }
+
   void upload(const mjModel * m, mjrContext * context)
   {
     if(dirty_) { mjr_uploadMesh(m, context, mesh_); dirty_=false; }

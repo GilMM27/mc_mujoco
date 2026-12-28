@@ -618,6 +618,13 @@ std::string merge_mujoco_models(const std::map<std::string, std::string> & mujoc
     mjRobots.push_back(mj_robot_from_xml(name, xmlFile, name));
   }
   {
+    if(const char * path = std::getenv("CBSF_FIXTURE"))
+    {
+      pugi::xml_document fixture;
+      if(!fixture.load_file(path) || !fixture.child("body"))
+        mc_rtc::log::error_and_throw("Invalid CBSF fixture {}", path);
+      out.child("worldbody").append_copy(fixture.child("body"));
+    }
     std::ofstream ofs(outFile);
     out_doc.save(ofs, "    ");
   }
