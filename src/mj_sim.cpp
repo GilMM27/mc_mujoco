@@ -343,7 +343,7 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
 
   for(const auto & [object, robotName] : trackedConvexObjects)
   {
-    const auto & robot = controller->robots().robot(robotName);
+    const auto & robot = controller->controller().robots().robot(robotName);
     const auto prefix = object + "_";
     auto & convexes = trackedConvexes_[robotName];
     for(int id = 0; id < model->nbody; ++id)
